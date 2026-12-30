@@ -1,0 +1,825 @@
+<!doctype html>
+<html lang="en-GB"><head>
+<script>
+(function() {
+
+
+
+
+
+const realParent = window.parent;
+const downloadTarget = '/';
+const cryptoObj = window.crypto;
+const RealURL = URL;
+const realDecodeURIComponent = decodeURIComponent;
+const RealTextEncoder = TextEncoder;
+const realAtob = atob;
+const realHistory = window.history;
+const RealHashChangeEvent = window.HashChangeEvent;
+const realDispatchEvent = window.dispatchEvent.bind(window);
+
+
+const realFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+const HTML_TO_IMAGE_SRC = "https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js";
+const HTML_TO_IMAGE_INTEGRITY = "sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==";
+let htmlToImageLoad = null;
+const loadHtmlToImage = () => {
+if (!htmlToImageLoad) {
+htmlToImageLoad = (realFetch
+? realFetch(HTML_TO_IMAGE_SRC, { integrity: HTML_TO_IMAGE_INTEGRITY, credentials: 'omit', referrerPolicy: 'no-referrer' })
+: Promise.reject(new Error('fetch unavailable'))
+)
+.then((res) => {
+if (!res.ok) throw new Error('html-to-image failed to load (' + res.status + ')');
+return res.text();
+})
+.then((source) => {
+
+
+const hidden = ['define', 'module', 'exports'].map((k) => {
+const entry = { k, own: Object.prototype.hasOwnProperty.call(window, k), v: window[k] };
+try { window[k] = undefined; } catch (e) {}
+return entry;
+});
+try {
+const el = document.createElement('script');
+el.text = source;
+(document.head || document.documentElement).appendChild(el);
+} finally {
+hidden.forEach(({ k, own, v }) => {
+try { if (own) { window[k] = v; } else { delete window[k]; } } catch (e) {}
+});
+}
+if (!window.htmlToImage) throw new Error('html-to-image unavailable after load');
+return window.htmlToImage;
+});
+
+htmlToImageLoad.catch(() => { htmlToImageLoad = null; });
+}
+return htmlToImageLoad;
+};
+
+
+
+
+const newRequestId =
+cryptoObj && typeof cryptoObj.randomUUID === "function"
+? function () { return cryptoObj.randomUUID(); }
+: function () { return Date.now() + "-" + Math.random(); };
+
+
+
+let callbacksMap = new Map();
+let streamControllers = new Map();
+
+window.claude = {
+complete: (prompt) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+});
+}
+};
+
+
+
+let storageReadsOut = 0;
+try { Object.defineProperty(window, '__storageReadsOut', { configurable: true, get: () => storageReadsOut }); } catch (e) {}
+window.storage = {
+get: (key, shared = false) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+storageReadsOut += 1;
+});
+},
+set: (key, value, shared = false) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+});
+},
+delete: (key, shared = false) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+});
+},
+list: (prefix, shared = false) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+storageReadsOut += 1;
+});
+}
+};
+
+
+const blobsByUrl = new Map();
+const realCreateObjectURL = URL.createObjectURL;
+const realRevokeObjectURL = URL.revokeObjectURL;
+const hasNoOrigin = window.origin === "null";
+URL.createObjectURL = (blob) => {
+const type = String(blob?.type);
+const url = !hasNoOrigin && /^image[/](png|jpe?g|gif|webp|avif|bmp|hei[cf])$/.test(type)
+? realCreateObjectURL(blob.slice(0, blob.size, type))
+: `blob-request://blob-${Date.now()}-${Math.random()}`;
+blobsByUrl.set(url, blob);
+return url;
+};
+URL.revokeObjectURL = (url) => {
+setTimeout(() => blobsByUrl.delete(url));
+realRevokeObjectURL(url);
+};
+
+
+window.fetch = (url, init = {}) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+const channelId = `fetch-${id}-${Date.now()}`;
+
+callbacksMap.set(id, { 
+resolve: (response) => {
+
+
+
+if (response.status === 204 || response.status === 205 || response.status === 304) {
+try {
+resolve(new Response(null, {
+status: response.status,
+statusText: response.statusText,
+headers: response.headers
+}));
+} catch (err) {
+
+reject(new TypeError(
+'Bridge fetch: unconstructable response (status ' + response.status + ')'
+));
+}
+return;
+}
+
+const stream = new ReadableStream({
+start(controller) {
+streamControllers.set(channelId, controller);
+},
+cancel() {
+streamControllers.delete(channelId);
+}
+});
+
+
+
+
+
+
+try {
+resolve(new Response(stream, {
+status: response.status,
+statusText: response.statusText,
+headers: response.headers
+}));
+} catch (err) {
+streamControllers.delete(channelId);
+reject(new TypeError(
+'Bridge fetch: unconstructable response (status ' + response.status + ')'
+));
+}
+},
+reject,
+channelId
+});
+
+realParent.postMessage({
+type: 'proxyFetch',
+id,
+url,
+init,
+channelId
+}, '*');
+});
+};
+
+let setOutOfSight = () => {};
+window.addEventListener('message', async (event) => {
+
+
+if (event.source !== realParent) return;
+if (event.data.type === 'outOfSight') {
+setOutOfSight(event.data.isOut === true);
+return;
+}
+if (event.data.type === 'takeScreenshot') {
+
+
+
+const screenshotNonce = event.data.nonce;
+const rootElement = document.getElementById('artifacts-component-root-html');
+if (!rootElement) {
+realParent.postMessage({
+type: 'screenshotError',
+nonce: screenshotNonce,
+error: new Error('Root element not found'),
+}, '*');
+return;
+}
+
+
+try {
+const htmlToImage = await loadHtmlToImage();
+
+
+const previewHeight = Math.ceil((rootElement.offsetWidth * 630) / 1200);
+const screenshot = await htmlToImage.toPng(rootElement, {
+...(rootElement.offsetHeight > previewHeight && {
+height: previewHeight,
+style: { height: window.getComputedStyle(rootElement).height, minHeight: '0', maxHeight: 'none' },
+}),
+imagePlaceholder:
+"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+});
+realParent.postMessage({
+type: 'screenshotData',
+nonce: screenshotNonce,
+data: screenshot,
+}, '*');
+} catch (err) {
+realParent.postMessage({
+type: 'screenshotError',
+nonce: screenshotNonce,
+error: err instanceof Error ? err : new Error(String(err)),
+}, '*');
+}
+} else if (event.data.type === 'claudeComplete') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+} else {
+callback.resolve(event.data.completion);
+}
+callbacksMap.delete(event.data.id);
+} else if (event.data.type === 'proxyFetchResponse') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+callbacksMap.delete(event.data.id);
+} else {
+
+callback.resolve({
+status: event.data.status,
+statusText: event.data.statusText,
+headers: event.data.headers
+});
+
+if (!event.data.body) {
+callbacksMap.delete(event.data.id);
+}
+}
+} else if (event.data.type === 'proxyFetchStream') {
+
+const controller = streamControllers.get(event.data.channelId);
+if (controller) {
+if (event.data.error) {
+controller.error(new Error(event.data.error));
+streamControllers.delete(event.data.channelId);
+} else if (event.data.done) {
+controller.close();
+streamControllers.delete(event.data.channelId);
+
+const callback = Array.from(callbacksMap.entries()).find(
+([_, value]) => value.channelId === event.data.channelId
+);
+if (callback) {
+callbacksMap.delete(callback[0]);
+}
+} else if (event.data.chunk) {
+controller.enqueue(new Uint8Array(event.data.chunk));
+}
+}
+} else if (event.data.type === 'storageGet') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+storageReadsOut -= 1;
+if (event.data.error) {
+callback.reject(Object.assign(new Error(event.data.error), { code: event.data.code }));
+} else {
+callback.resolve(event.data.result);
+}
+callbacksMap.delete(event.data.id);
+} else if (event.data.type === 'storageSet') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+} else {
+callback.resolve(event.data.result);
+}
+callbacksMap.delete(event.data.id);
+} else if (event.data.type === 'storageDelete') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+} else {
+callback.resolve(event.data.result);
+}
+callbacksMap.delete(event.data.id);
+} else if (event.data.type === 'storageList') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+storageReadsOut -= 1;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+} else {
+callback.resolve(event.data.result);
+}
+callbacksMap.delete(event.data.id);
+}
+});
+
+
+
+const resolvedHref = (linkEl) => {
+if (typeof linkEl.href === "string") return linkEl.href;
+const written = linkEl.href?.baseVal;
+
+if (!written || written.trim().startsWith("#")) return "";
+try {
+return new RealURL(written, linkEl.baseURI).href;
+} catch (error) {
+return written;
+}
+};
+
+
+
+const sameDocumentFragment = (linkEl) => {
+const written = linkEl.getAttribute("href")?.trim();
+if (!written?.startsWith("#") || document.querySelector("base[href]")) return null;
+return written.slice(1);
+};
+
+
+const focusFragmentTarget = (target, focusVisible) => {
+if (!document.hasFocus() || target === document.body) return;
+target.focus({ preventScroll: true, focusVisible });
+if (document.activeElement === target || target.hasAttribute("tabindex")) return;
+const takeBack = () => {
+if (document.activeElement === target) return;
+target.removeAttribute("tabindex");
+target.removeEventListener("blur", takeBack);
+};
+target.setAttribute("tabindex", "-1");
+target.addEventListener("blur", takeBack);
+target.focus({ preventScroll: true, focusVisible });
+takeBack();
+};
+
+
+const moveAddress = (fragment) => {
+const oldURL = window.location.href;
+const newURL = new RealURL("#" + fragment, oldURL).href;
+if (newURL === oldURL) return;
+try {
+realHistory.replaceState(realHistory.state, "", newURL);
+} catch (error) {
+
+return;
+}
+setTimeout(() => realDispatchEvent(new RealHashChangeEvent("hashchange", { oldURL, newURL })));
+};
+
+const scrollToFragment = (fragment, linkEl) => {
+let decoded = fragment;
+try {
+decoded = realDecodeURIComponent(fragment);
+} catch (error) {}
+let target = document.getElementById(fragment) ?? document.getElementById(decoded);
+for (const named of target ? [] : document.getElementsByName(decoded)) {
+if (named.localName === "a") {
+target = named;
+break;
+}
+}
+if (target) {
+target.scrollIntoView();
+focusFragmentTarget(target, linkEl.matches(":focus-visible"));
+} else if (decoded.toLowerCase() === "top") {
+window.scrollTo(0, 0);
+} else {
+return false;
+}
+return true;
+};
+
+
+const hexPair = /^[0-9a-f]{2}$/i;
+const dataUrlFile = (href) => {
+const hash = href.indexOf("#");
+const url = hash === -1 ? href : href.slice(0, hash);
+const comma = url.indexOf(",");
+if (comma === -1) return null;
+const header = url.slice(0, comma);
+const payload = url.slice(comma + 1);
+const mimeMatch = header.match(/data:([^;]+)/);
+const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+const declaredBase64 = header
+.split(";")
+.slice(1)
+.some((param) => param.trim().toLowerCase() === "base64");
+const type = mimeMatch ? mimeMatch[1].trim().toLowerCase() : "";
+const binaryType = type !== "" && !type.startsWith("text/");
+if (declaredBase64 || (binaryType && !payload.includes("%"))) {
+let binary = null;
+try {
+binary = realAtob(
+payload.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+);
+} catch (error) {
+if (declaredBase64) return null;
+}
+if (binary !== null) {
+const bytes = new Uint8Array(binary.length);
+for (let i = 0; i < binary.length; i++) {
+bytes[i] = binary.charCodeAt(i);
+}
+return { mimeType, data: bytes.buffer };
+}
+}
+const input = new RealTextEncoder().encode(payload);
+const bytes = new Uint8Array(input.length);
+let length = 0;
+for (let i = 0; i < input.length; i++) {
+if (input[i] === 0x25 && i + 2 < input.length) {
+const pair = String.fromCharCode(input[i + 1], input[i + 2]);
+if (hexPair.test(pair)) {
+bytes[length++] = parseInt(pair, 16);
+i += 2;
+continue;
+}
+}
+bytes[length++] = input[i];
+}
+return { mimeType, data: bytes.slice(0, length).buffer };
+};
+
+const onLinkClick = (event) => {
+
+if (typeof event.target?.closest !== "function") return;
+
+const linkEl = event.target.closest("a, area[href]");
+const href = linkEl && resolvedHref(linkEl);
+if (!href) return;
+
+const fragment = sameDocumentFragment(linkEl);
+if (fragment !== null) {
+const handledByArtifact = event.defaultPrevented;
+event.preventDefault();
+if (handledByArtifact || fragment === "") return;
+
+if (false && (event.isTrusted || document.hasFocus())) moveAddress(fragment);
+if (scrollToFragment(fragment, linkEl)) return;
+
+
+realParent.postMessage({ type: 'openExternal', href }, '*');
+return;
+}
+const filename = linkEl.getAttribute("download") ?? "";
+
+event.preventDefault();
+event.stopImmediatePropagation();
+followLink(href, filename);
+};
+
+const followLink = (href, filename) => {
+if (/^blob(-request)?:/.test(href)) {
+const blob = blobsByUrl.get(href);
+if (!blob) return;
+void blob.arrayBuffer().then((data) => {
+realParent.postMessage({
+type: "downloadFile",
+filename,
+data,
+mimeType: blob.type || "application/octet-stream",
+}, downloadTarget);
+});
+} else if (href.startsWith("data:")) {
+const file = dataUrlFile(href);
+if (!file) return;
+realParent.postMessage({
+type: "downloadFile",
+filename,
+data: file.data,
+mimeType: file.mimeType,
+}, downloadTarget);
+} else {
+let linkUrl;
+try {
+linkUrl = new URL(href);
+} catch (error) {
+return;
+}
+
+if (linkUrl.hostname === window.location.hostname) return;
+
+realParent.postMessage({
+type: 'openExternal',
+href,
+}, '*');
+}
+};
+window.addEventListener('click', onLinkClick);
+
+
+
+const RealAnchor = window.HTMLAnchorElement;
+const RealMouseEvent = window.MouseEvent;
+const anchorProto = RealAnchor?.prototype;
+const superProto = anchorProto && Object.getPrototypeOf(anchorProto);
+if (typeof RealAnchor === 'function' && typeof RealMouseEvent === 'function' && typeof superProto?.click === 'function' && typeof superProto?.dispatchEvent === 'function') {
+const onMissedClick = (event) => {
+if (!event.defaultPrevented) onLinkClick(event);
+};
+
+
+window.addEventListener('click', (event) => {
+const pressed = event.composedPath().find((el) => ['a', 'input', 'label', 'summary'].includes(el.localName));
+if (pressed instanceof RealAnchor && !pressed.isContentEditable && event instanceof RealMouseEvent && event.cancelable) setTimeout(() => {
+if (!event.defaultPrevented && pressed.matches('[download][href^="blob:"]')) followLink(pressed.href, pressed.download);
+});
+}, true);
+
+const listening = new WeakSet();
+const callHearingMissed = (anchor, bubbles, call) => {
+if (!(anchor instanceof RealAnchor) || !anchor.matches('[download], [href^="blob:"]') || (anchor.isConnected && bubbles) || listening.has(anchor)) {
+return call();
+}
+listening.add(anchor);
+anchor.addEventListener('click', onMissedClick);
+try {
+return call();
+} finally {
+listening.delete(anchor);
+anchor.removeEventListener('click', onMissedClick);
+}
+};
+anchorProto.click = function () {
+return callHearingMissed(this, true, () => superProto.click.call(this));
+};
+anchorProto.dispatchEvent = function (event) {
+const call = () => superProto.dispatchEvent.call(this, event);
+return event instanceof RealMouseEvent && event.type === 'click' ? callHearingMissed(this, event.bubbles, call) : call();
+};
+}
+
+const originalOpen = window.open;
+window.open = function (url) {
+realParent.postMessage({
+type: "openExternal",
+href: url,
+}, "*");
+};
+
+window.addEventListener('error', (event) => {
+realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+});
+const { failedLoadText, forwardConsole } = (() => {
+function failedLoadText(r){try{const t=r;if(t.isTrusted!==!0||t.type!=="error")return;const e=t.target,i=e.complete===!1||e.naturalWidth>0||e.error===null;if(e.nodeType!==1||i)return;const n=e.currentSrc!==e.src&&e.currentSrc||e.getAttribute("src")||e.getAttribute("href");return n?`Couldn\u2019t load ${n.length>200?n.slice(0,100)+"\u2026"+n.slice(-100):n}`:void 0}catch{return}}function forwardConsole(r,t){const e=String,i=o=>{try{return failedLoadText(o)??e(o??"")}catch{return"[object Object]"}},n=[["log",""],["error","Error: "],["warn","Warning: "]];for(const[o,s]of n){const u=r[o];r[o]=(...c)=>{u.apply(r,c),t(s+c.map(i).join(" "))}}}
+return { failedLoadText, forwardConsole };
+})();
+
+
+window.addEventListener('unhandledrejection', (event) => {
+
+const failedLoad = failedLoadText(event.reason);
+setTimeout(() => {
+if (event.defaultPrevented || document.readyState === 'loading' || !window.innerHeight) return;
+for (const el of document.querySelectorAll('body *')) {
+if (el.getBoundingClientRect().height > 0) return;
+}
+if (document.body?.innerText.trim()) return;
+realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + (event.reason?.message || failedLoad || event.reason) }, '*');
+}, 1000);
+});
+
+try {
+(() => {
+const u=URL;function guardAgainstLeaving(t,d,g){const{navigation:n}=t;if(t===t.top||!(n instanceof t.EventTarget&&"currentEntry"in n))return()=>{};const{document:o,navigator:s}=t,i="userAgentData"in s,v=i?/^about:/:/^(?!https?:|data:|blob:)/,c=a=>{const{canIntercept:f,destination:l,downloadRequest:h}=a;if(a.defaultPrevented||!a.cancelable||f||h!==null||v.test(l.url)||(a.preventDefault(),!o.hasFocus()||!i&&o.activeElement?.matches(":read-write")))return;const e=new u(l.url),r=new u(o.baseURI);e.protocol==="blob:"||e.origin!==r.origin?s.userActivation?.isActive!==!1&&d(e.href):i&&e.hash&&e.pathname+e.search===r.pathname+r.search&&g?.(e.hash.slice(1))};return n.addEventListener("navigate",c),()=>n.removeEventListener("navigate",c)}
+guardAgainstLeaving(window, (href) => followLink(href, ""), (fragment) => {
+if (false) moveAddress(fragment);
+scrollToFragment(fragment, document.activeElement ?? document.documentElement);
+});
+})();
+} catch (e) {}
+
+
+try {
+(() => {
+function hearStoppedLinkClicks(o,l){const i=Reflect.get(o.EventTarget.prototype,"addEventListener"),r=o.setTimeout.bind(o);o.addEventListener("click",t=>{const s=t.target.closest?.("a, area[href], input, label, select, summary, textarea");if(!s?.matches("a, area")||!(t.isTrusted||s.hasAttribute("download")))return;const a=t.composedPath(),n=a.slice(a.indexOf(s),-1),c=e=>{e===t&&t.cancelBubble&&!t.defaultPrevented&&l(t,s)};for(const e of n)i.call(e,"click",c);r(()=>{for(const e of n)e.removeEventListener("click",c)})},!0)}
+hearStoppedLinkClicks(window, (event, linkEl) => {
+
+const href = resolvedHref(linkEl);
+const elsewhere = /^(https?|blob-request|data):/.test(href) && !href.startsWith(new RealURL(linkEl.baseURI).origin + "/");
+if (elsewhere && !linkEl.isContentEditable) onLinkClick(event);
+});
+})();
+} catch (e) {}
+
+try {
+if (false) (() => {
+const z=/^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/;function sendSubmitEvents(o,x){const{document:d,SubmitEvent:K}=o,{apply:C,get:m,getPrototypeOf:D}=Reflect,{stringify:I}=JSON,{max:R}=Math,q=String,s=o.HTMLFormElement.prototype,V=o.Document.prototype,p=m(s,"requestSubmit");let M=!p;const u=d.createElement("form");if(u.addEventListener("submit",t=>{M=!0,t.preventDefault(),t.stopPropagation()}),d.documentElement.append(u),u.requestSubmit?.(),u.remove(),M)return()=>{};const k=o.setTimeout.bind(o),_=o.clearTimeout.bind(o),c=(t,e)=>m(s,e,t),E=new WeakSet,H=t=>/^(submit|image)$/.test(t.type),f=(t,e)=>{if(E.has(t)||!c(t,"isConnected"))return;const n=V.hasFocus.call(d)?"reportValidity":"checkValidity";E.add(t);const r=(c(t,"noValidate")||e?.formNoValidate||s[n].call(t))&&s.dispatchEvent.call(t,new K("submit",{bubbles:!0,cancelable:!0,submitter:e}));E.delete(t),r&&(e?.formMethod||c(t,"method"))==="dialog"&&s.closest.call(t,"dialog")?.close(e?.getAttribute("value")??void 0)},T=t=>t.composedPath().find(e=>e.tagName==="BUTTON"||e.tagName==="INPUT");let b=0,S=0;const O=t=>{b+=t.filter(({target:e,attributeName:n,oldValue:r})=>!n||s.getAttribute.call(e,n)!==r).length},g=new o.MutationObserver(O),h=t=>{O(g.takeRecords());const e=[...c(t,"elements")];return I([b,e.map(n=>[n.checked,q(n.value)])])},N=(t,e)=>{for(const n of[d,t.getRootNode()])g.observe(n,{subtree:!0,childList:!0,attributeOldValue:!0,characterData:!0});return _(S),S=k(()=>g.disconnect(),1e3),h(e)},v=()=>{b++};let L;const F=t=>{const e=T(t);L=t.type==="keydown"&&t.key==="Enter"&&e?.form?N(e,e.form):void 0},P=new WeakMap,W=t=>{const e=T(t);if(e?.form){const n=N(e,e.form);P.set(e,t.isTrusted&&!t.detail&&L||n)}},A=new WeakSet,y=o.EventTarget.prototype,U=Object.freeze({__proto__:null,apply(t,e,n){C(t,e,n),e&&n[0]==="click"&&A.add(e)}}),B=m(y,"addEventListener");y.addEventListener=new Proxy(B,U);const j=t=>{const e=x?.(t);return!!(e?e.onClick:t.onclick)},$=(t,e)=>{const n=t.composedPath(),r=R(n.indexOf(e.form),n.indexOf(e)+1),i=e.hasAttribute("type");return n.slice(0,r).some(l=>j(l)||!i&&A.has(l))},w=Object.entries({click:W,copy:v,DOMActivate:t=>{const e=T(t);t.isTrusted&&e?.form&&H(e)&&!e.matches(":disabled")&&!$(t,e)&&h(e.form)===P.get(e)&&f(e.form,e)},keydown:F,keypress:t=>{const e=t.composedPath()[0],{form:n}=e,r=a=>a.tagName==="INPUT"&&z.test(a.type);if(!t.isTrusted||t.key!=="Enter"||!n||!r(e))return;const i=e.getRootNode(),l=[...c(n,"elements"),...D(i).querySelectorAll.call(i,"input[type=image]")].filter(a=>a.form===n);if(l.filter(r).length===1&&!l.some(H)){const a=L;k(()=>{!t.defaultPrevented&&h(n)===a&&f(n,null)})}},keyup:F,focusin:v,submit:v});for(const[t,e]of w)o.addEventListener(t,e,!0);return s.requestSubmit=function(t){p.call(this,t),f(this,t??null)},()=>{for(const[t,e]of w)o.removeEventListener(t,e,!0);s.requestSubmit=p,y.addEventListener=B}}
+sendSubmitEvents(window);
+})();
+} catch (e) {}
+
+try {
+(() => {
+
+const { AbortController, getSelection, HTMLInputElement, InputEvent, Intl, navigator, setTimeout } = window;
+"use strict";var decimalComma=(()=>{var u=Object.defineProperty;var E=Object.getOwnPropertyDescriptor;var w=Object.getOwnPropertyNames;var h=Object.prototype.hasOwnProperty;var L=(n,e)=>{for(var t in e)u(n,t,{get:e[t],enumerable:!0})},I=(n,e,t,o)=>{if(e&&typeof e=="object"||typeof e=="function")for(let a of w(e))!h.call(n,a)&&a!==t&&u(n,a,{get:()=>e[a],enumerable:!(o=E(e,a))||o.enumerable});return n};var T=n=>I(u({},"__esModule",{value:!0}),n);var R={};L(R,{keepDecimalCommas:()=>D});function m(n={}){Object.assign(s,n),navigator.platform==="iPhone"?A():(navigator.userAgent.includes("; wv)")||k())&&C()}function k(){return/Android.* Chrome\//.test(navigator.userAgent)&&navigator.language.startsWith("es-")&&navigator.language!=="es-CR"}function A(){v(()=>!0);let n,e=!1;window.addEventListener("keydown",t=>{n=t.key===","&&!t.repeat?t:void 0,e=!1},!0),window.addEventListener("beforeinput",t=>{e=t.data===""},!0),window.addEventListener("keyup",t=>{let o=d(t);n&&e&&M(n,t)&&o?.inputMode==="decimal"&&f()&&g(o)},!0)}function C(){let n=()=>l(navigator.language)&&!l();v(n);let e;for(let t of["beforeinput","textInput"])window.addEventListener(t,o=>{e=d(o)?.value},!0),window.addEventListener(t,o=>{let a=d(o);o.data===","&&a&&(o.defaultPrevented||t==="textInput")&&a.matches(":focus")&&a.value===e&&n()&&f()&&x(a)&&(o.preventDefault(),g(a))})}function x(n){return["beforeinput","textInput"].every(e=>n.dispatchEvent(new InputEvent(e,{data:".",inputType:"insertText",bubbles:!0,cancelable:!0,composed:!0})))}function d(n){let[e]=n.composedPath();return e instanceof HTMLInputElement&&e.type==="number"&&e.inputMode!=="numeric"&&!/^\d+$/.test(e.step)?e:void 0}function M(n,e){return e.key===n.key&&e.target===n.target&&e.timeStamp-n.timeStamp<2}function g(n){let e=n.value;document.execCommand("insertText",!1,"."),/^-?\d+$/.test(e)&&n.value===e&&P(n)}function P(n){let e=new AbortController,t={signal:e.signal};n.addEventListener("keydown",()=>{e.abort(),getSelection()?.modify("move","forward","lineboundary")},t);for(let o of["pointerdown","blur"])n.addEventListener(o,()=>e.abort(),t)}function l(n){return 1.5.toLocaleString(n).includes(",")}var s={},c={};function f(n=1/0){let{timeZone:e}=new Intl.DateTimeFormat().resolvedOptions(),t=c[e]??(c[e]=K(e));for(let o=0;o<n&&!(e in s);o++){let{done:a,value:i}=t.next();a&&(s[e]=i)}return s[e]}function v(n){let e=!1,t=()=>{f(20)===void 0&&setTimeout(t)};for(let o of["focusin","keydown"])window.addEventListener(o,a=>{!e&&d(a)&&(e=!0,setTimeout(()=>{n()&&t()}))},!0)}function*K(n){let e=n.replace("Kyiv","Kiev").replace("Ho_Chi_Minh","Saigon").replace("Nuuk","Godthab").replace("Faroe","Faeroe").replace("Argentina/",""),t="ABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""),o=navigator.languages.join().match(/\b[A-Z]{2}\b/g)??[];for(let a of[...o,...t.flatMap(i=>t.map(r=>i+r))]){let i=new Intl.Locale(`und-${a}`),r=i.getTimeZones?.()??[];if(r.includes(n)||r.includes(e)){let{language:b,region:p}=i.maximize();return l(p==="PY"?"es-PY":`${b}-${p}`)}yield}return!1}var y=!1;function D(){y||(y=!0,m({"Africa/Johannesburg":!1,"America/Costa_Rica":!1,"America/La_Paz":!1}))}return T(R);})();
+decimalComma.keepDecimalCommas();
+})();
+} catch (e) {}
+
+try {
+(() => {
+const m=1e3,b=Reflect.apply;function lacksWebgl(e,l=Object.getOwnPropertyDescriptor(e.HTMLCanvasElement.prototype,"getContext")?.value){if(typeof e.WebGLRenderingContext!="function")return!0;if(typeof l!="function")return!1;const u=e.document.createElement("canvas"),o=b(l,u,["webgl"])??b(l,u,["experimental-webgl"]);return o instanceof e.WebGLRenderingContext&&o.getExtension("WEBGL_lose_context")?.loseContext(),o===null}function watchWebgl(e,l){const u=e.setTimeout.bind(e),o=e.HTMLCanvasElement.prototype,i=Object.getOwnPropertyDescriptor(o,"getContext"),f=i?.value;if(!i||typeof f!="function")return()=>{};let s=!1,d=!1,p=!1,c=null;const g=new WeakSet,h=new WeakSet,C=t=>{const{width:n,height:r}=t.getBoundingClientRect();return t.isConnected&&t.ownerDocument===e.document&&n>0&&r>0},a=()=>{d||(d=p)},L=(t,n,r)=>{if(n!=="webgl"&&n!=="webgl2"&&n!=="experimental-webgl"){r&&h.add(t);return}if(r){c=!0;return}s||g.has(t)||(c??(c=!lacksWebgl(e,f)),!c&&(g.add(t),e.addEventListener("error",a),e.addEventListener("unhandledrejection",a),p=!0,u(()=>{p=!1},0),u(()=>{!s&&!h.has(t)&&(d||C(t))&&(s=!0,l())},1e3)))};return Object.defineProperty(o,"getContext",{...i,value:function(...n){const r=b(f,this,n);try{L(this,n[0],r!==null)}catch{}return r}}),()=>{s=!0,e.removeEventListener("error",a),e.removeEventListener("unhandledrejection",a),Object.defineProperty(o,"getContext",i)}}
+watchWebgl(window, () => realParent.postMessage({ type: 'webglUnavailable' }, '*'));
+})();
+} catch (e) {}
+
+        try {
+          (() => {
+            // A page may have a class Element of its own.
+            const { Element, HTMLElement, ShadowRoot } = window;
+            "use strict";var unusedEscape=(()=>{var s=Object.defineProperty;var h=Object.getOwnPropertyDescriptor;var w=Object.getOwnPropertyNames;var b=Object.prototype.hasOwnProperty;var g=(e,t)=>{for(var o in t)s(e,o,{get:t[o],enumerable:!0})},v=(e,t,o,r)=>{if(t&&typeof t=="object"||typeof t=="function")for(let n of w(t))!b.call(e,n)&&n!==o&&s(e,n,{get:()=>t[n],enumerable:!(r=h(t,n))||r.enumerable});return e};var _=e=>v(s({},"__esModule",{value:!0}),e);var L={};g(L,{watchUnusedEscape:()=>S});var T=/^(checkbox|radio|range|button|submit|reset|image)$/i;function d(e){return document.designMode==="on"?!0:A(e.composedPath()[0]??e.target)}function A(e){if(!(e instanceof Element))return!1;let t=e.closest("input,textarea,select");return t!==null&&!(t.tagName==="INPUT"&&T.test(t.getAttribute("type")??""))?!0:e instanceof HTMLElement&&e.isContentEditable}var N=/Mac/.test(navigator.platform);var q=Object.freeze({__frame_escape:!0,__fc_escape:!0});function x(e){return e instanceof HTMLElement&&e.popover!=="manual"}function P(e){return[document,...e.filter(t=>t instanceof ShadowRoot)]}function u(e){if(document.fullscreenElement)return!0;let t=P(e),o=()=>t.some(r=>r.querySelector("dialog:modal")!==null);try{return o()||t.some(r=>Array.from(r.querySelectorAll("[popover]:popover-open")).some(x))}catch{try{return o()}catch{return!1}}}function f(e){return R(e)&&!d(e)}function R(e){return!(e.defaultPrevented||e.repeat||e.isComposing||e.keyCode===229||e.ctrlKey||e.altKey||e.metaKey||e.shiftKey)}var a=new Set,m=new WeakSet,c={code:"",at:-1/0},M=10;typeof window<"u"&&(window.addEventListener("keydown",e=>{let{code:t,timeStamp:o}=e;(a.has(t)&&!e.metaKey||t===c.code&&o-c.at<M)&&m.add(e),a.add(t)},{capture:!0,passive:!0}),window.addEventListener("keyup",({code:e,key:t,timeStamp:o})=>{a.delete(e),c={code:e,at:o},t==="Meta"&&a.clear()},{capture:!0,passive:!0}),window.addEventListener("blur",()=>a.clear()));function p(e){return e.repeat||m.has(e)}var E=["keydown","keypress","keyup"];function S(e){let t=new WeakSet,o=EventTarget.prototype,r=Reflect.get(o,"addEventListener");r.call(window,"keydown",n=>{let i=n.composedPath();n instanceof KeyboardEvent&&n.key==="Escape"&&n.isTrusted&&!p(n)&&f(n)&&!u(i)&&!i.some(l=>t.has(l)||E.some(y=>Reflect.get(l,`on${y}`)))&&e()},!0),o.addEventListener=function(...n){let i=this??window;return E.includes(n[0])&&n[1]instanceof Object&&t.add(i),r.apply(i,n)}}return _(L);})();
+            unusedEscape.watchUnusedEscape(() => realParent.postMessage({ type: 'unusedEscape' }, '*'));
+          })();
+        } catch (e) {}
+
+
+forwardConsole(window.console, (line) => realParent.postMessage({ type: 'console', message: line }, '*'));
+})();
+</script>
+<style id="claude-scrollbar">@layer claude-scrollbar{*{scrollbar-width:thin}html{scrollbar-color:rgb(128 128 128 / 50%) transparent}}</style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rare Wheels</title>
+<meta name="claude:search" content="A car spotting game for walks and car journeys. An adult enters the make, or make and model, a child sees and it scores 1 to 100 by how rare it is on UK roads, using a DfT vehicle licensing file the player loads. Styled like a number plate and road sign.">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);--bg:#e9edf0;--card:#fff;--ink:#17212b;--sign:#00664f;--plate:#ffd307;--mute:#53606c;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#121a21;--card:#1d2832;--ink:#eef2f4;--sign:#2f9e82;--mute:#a7b4bf;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#121a21;--card:#1d2832;--ink:#eef2f4;--sign:#2f9e82;--mute:#a7b4bf;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.4 "Overpass",system-ui,sans-serif}
+main{max-width:30rem;margin:auto;padding:1rem}
+h1{font-size:1.8rem;margin:.2rem 0 1rem}
+button,input,.file{font:inherit;min-height:3.2rem;border-radius:.5rem;width:100%}
+input{border:2px solid var(--mute);background:var(--card);color:var(--ink);padding:0 .8rem;margin-top:.6rem}
+input[type=file]{padding:.6rem}
+button{border:0;background:var(--sign);color:#fff;font-weight:800;margin-top:.6rem}
+button.alt{background:var(--card);color:var(--ink);font-weight:400;text-align:left;padding:0 .8rem}
+.modes{display:flex;gap:.5rem}.modes button{background:var(--card);color:var(--ink)}
+.modes button[aria-pressed=true]{background:var(--sign);color:#fff}
+#plate{background:var(--plate);color:#111;border:3px solid #111;border-radius:.7rem;text-align:center;padding:.6rem;margin:1rem 0}
+#score{font-size:5rem;font-weight:900;line-height:1}
+li{display:flex;justify-content:space-between;padding:.5rem 0;border-bottom:1px solid var(--mute)}
+ul{list-style:none;padding:0}
+p{color:var(--mute)}[hidden]{display:none!important}
+</style>
+<link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;800;900&amp;display=swap" rel="stylesheet">
+</head>
+<body id="artifacts-component-root-html">
+<main>
+<h1>Rare Wheels</h1>
+<section id="setup">
+<p>One-time setup: download <b>df_VEH0120_UK.csv</b> from GOV.UK (search “vehicle licensing statistics data files”), then choose it here. It’s about 40 MB, so use Wi-Fi.</p>
+<input type="file" id="file" accept=".csv,text/csv">
+<p id="status" role="status"></p>
+</section>
+<section id="game" hidden="">
+<div class="modes">
+<button id="easy" aria-pressed="true">Easy: make</button>
+<button id="hard" aria-pressed="false">Hard: model</button>
+</div>
+<input id="make" placeholder="Make, e.g. Ford" autocomplete="off">
+<div id="makeList"></div>
+<input id="model" placeholder="Model, e.g. Fiesta" autocomplete="off" hidden="">
+<div id="modelList"></div>
+<div id="plate" aria-live="polite"><div id="score">?</div><div id="what">1 is common, 100 is very rare</div></div>
+<h2>This trip: <span id="total">0</span> points</h2>
+<ul id="log"></ul>
+<button id="undo">Remove last spot</button>
+<button id="new">Start a new trip</button>
+<p id="source"></p>
+<button id="build">Download app with data built in</button>
+<button id="reload" class="alt">Load a newer data file</button>
+</section>
+</main>
+<script type="application/json" id="db">{"quarter":"2026 Q2","makes":{"ABARTH":{"n":29704,"models":{"124":40,"500":5333,"595":20359,"695":1434,"600E":346,"PUNTO":483,"SPIDER":1675}},"AION":{"n":102,"models":{"V ADVANCED":101}},"AIXAM":{"n":435,"models":{"500":6,"MEGA":46,"A751":13,"COUPE":12,"CROSSLINE":187,"CROSSOVER":154,"SCOUTY":2}},"ALFA ROMEO":{"n":67342,"models":{"33":23,"75":61,"145":63,"146":36,"147":1027,"155":51,"156":687,"159":2031,"164":59,"166":114,"1750":243,"2000":700,"JUNIOR":2909,"BRERA":1257,"GIULIA":7994,"GIULIETTA":21837,"GT":1103,"MITO":14320,"SPIDER":2644,"STELVIO":4550,"GTV":927,"TONALE":2546,"4C":390,"8C":16,"ALFA 33":14,"ALFA 6":3,"ALFA 75":1,"ALFA 90":4,"ALFASUD":167,"ALFETTA":158,"ARNA 1.2":1,"ASD HATCH":37,"BERLINA":12,"GTA":4,"MONTREAL":58,"SPRINT":76,"SUPER":5,"SZ":25}},"ALPINE":{"n":4896,"models":{"A290":3182,"A390":39,"A110":1665}},"ARIEL":{"n":242,"models":{}},"ASTON MARTIN":{"n":25436,"models":{"DB6":445,"DB7":1410,"DB9":3698,"VANQUISH":1439,"VALKYRIE":21,"CYGNET":120,"DB1":1,"DB11":2453,"DB12":862,"DB2":19,"DB2/4":32,"DB3":5,"DB4":81,"DB5":293,"DBR":1,"DBS":1653,"DBX":1840,"LAGONDA":44,"ONE-77":3,"RAPIDE":691,"SPEEDSTER":2,"V8":540,"VALIANT":1,"VALOUR":9,"VANTAGE":8147,"VIRAGE":302,"VOLANTE":71,"ZAGATO":5,"VALHALLA":39}},"AUDI":{"n":1995562,"models":{"60":1,"70":1,"80":607,"90":62,"100":257,"200":28,"A6":118045,"E-TRON":22394,"Q4":62665,"Q6":18650,"Q8":15100,"RS6":5455,"S6":1755,"SQ6":999,"SQ8":1351,"CABRIOLET":746,"A1":266565,"A2":4946,"A3":433131,"A4":217726,"A5":123324,"A7":15246,"A8":8928,"ALLROAD":700,"AVANT":22,"COUPE":408,"Q2":114092,"Q3":168840,"Q5":125660,"Q7":50918,"QUATTRO":485,"RS4":5920,"RS5":3580,"S4":8768,"S5":11174,"S7":615,"SQ5":13221,"SQ7":4239,"TT":58867,"TTS":42606,"S1":2646,"S8":896,"RSQ8":1673,"C":55,"R8":3470,"RS3":8996,"RS7":794,"RSQ3":3376,"RS2":31,"S3":36106,"SQ2":2247,"SUPER 90":36,"TTRS":1320,"V8":6}},"AUSTIN":{"n":31322,"models":{"6":191,"7":7,"8":85,"10":27,"1100":363,"1300":229,"1800":107,"2200":7,"MINI":8620,"SPRITE":403,"A110":75,"A135":20,"A35":1687,"A40":1506,"A60":371,"A95":50,"HEALEY":2094,"METRO":292,"SIX":24,"TAXI":21,"A30":801,"MAESTRO":124,"3 LITRE":62,"A105":16,"A50":98,"A55":373,"A99":18,"ALLEGRO":284,"AMBASSADOR":40,"MAXI":99,"MONTEGO":23,"NASH":48,"PRINCESS":72,"SEVEN":2165,"HALF TON VAN":23}},"AUSTIN HEALEY":{"n":3887,"models":{}},"AUSTIN-MORRIS":{"n":3183,"models":{"MINI":2924,"MAXI":91,"PRINCESS":46}},"BENTLEY":{"n":26866,"models":{"CONTINENTAL":13930,"BENTAYGA":4259,"ARNAGE":1079,"AZURE":175,"TURBO":381,"BROOKLANDS":303,"FLYING SPUR":1194,"EIGHT":18,"MULSANNE":683}},"BMW":{"n":2067367,"models":{"700":17,"1500":1,"1502":26,"1600":16,"1602":68,"1800":13,"1802":4,"2000":82,"2002":449,"2500":18,"2800":18,"3000":2,"3200":1,"I3":24982,"I4":42507,"I5":9898,"I7":2101,"IX":19514,"IX1":20893,"IX2":9731,"IX3":20206,"Z3":8070,"1 SERIES M":266,"1 SERIES":427398,"2 SERIES":161474,"3.0 S":16,"3 SERIES":457574,"4 SERIES":114099,"5 SERIES":186474,"6 SERIES":18684,"7 SERIES":16076,"8 SERIES":7167,"ALPINA B3":334,"ALPINA B4":59,"ALPINA B5":112,"ALPINA D3":168,"ALPINA D4":59,"ALPINA D5":45,"ALPINA XD3":69,"M3":18726,"X1":131609,"X2":27331,"X3":119308,"X3 M":2392,"X4":18400,"X5":99397,"X5 M":1653,"X6":15156,"X7":6532,"Z4":30719,"M5":7010,"X6 M":647,"3.0 CS":129,"3.0 CSI":53,"3.0 CSL":1,"3.0 L":2,"3.0 SI":24,"3.3 L":8,"ALPINA B10":13,"ALPINA B6":1,"ALPINA B7":3,"ALPINA B8":8,"ALPINA XB7":21,"CI AUTO":154,"FRASER NASH":9,"M535I":120,"M COUPE":233,"M ROADSTER":255,"M1":5,"M2":9753,"M4":14687,"M6":1052,"M635 CSI":70,"M8":776,"R 45":1,"X4 M":981,"Z1":51,"Z4 M":2792,"Z8":46,"I8":1983,"XM":1483}},"BOND":{"n":249,"models":{"875":4,"BUG":33,"EQUIPE":80,"250G":3,"PETROL TRICYCLE":4}},"BYD":{"n":94436,"models":{"ATTO 2":2221,"ATTO 3":10818,"DOLPHIN":15233,"E6":2,"SEAL":50926,"SEALION":15067,"ETP3":164,"SHARK":3}},"CADILLAC":{"n":1528,"models":{"LYRIQ EV":15,"OPTIQ":1,"VISTIQ":1,"BLS":88,"CTS":59,"ESCALADE":115,"SEVILLE":39,"SRX":16,"STS":14}},"CHANGAN":{"n":1898,"models":{"DEEPAL":1886}},"CHEVROLET":{"n":41034,"models":{"AVEO":5682,"CAPTIVA":3244,"CRUZE":3501,"EPICA":25,"ORLANDO":2698,"TRAX":1284,"KALOS":1274,"LACETTI":1062,"MATIZ":5988,"SPARK":11460,"TACUMA":117,"CORVETTE":423,"CAMARO":167,"VOLT":89}},"CITROEN":{"n":1083174,"models":{"1800":16,"2CV":3010,"AMI":126,"AX":212,"C-ZERO":163,"C1":149216,"DS":368,"DYANE":333,"BERLINGO":201414,"E-BERLINGO":3361,"E-C3":6164,"E-C4":2327,"C4":169057,"E-C5":509,"SPACETOURER":6887,"DISPATCH":66263,"E-RELAY":12,"RELAY":72892,"ALLIED":301,"BX":216,"C-CROSSER":1067,"C2":5773,"C3":249531,"C5":37022,"C6":231,"C8":498,"CX":151,"D SPECIAL":37,"DS21":42,"DS3":59354,"DS4":8169,"DS5":3451,"NEMO":10128,"PLURIEL":60,"SAXO":2144,"SM":98,"SYNERGIE":81,"VISA":32,"XANTIA":234,"XM":94,"XSARA":14275,"ZX":221,"ADRIA":3,"BURSTNER":24,"C15":669,"C25":92,"CAPRON CARADO":21,"DETHLEFFS":39,"G SPECIAL":9,"GS":53,"HOBBY ON TOUR":7,"HYMER":2,"PILOTE":75,"PLA":1,"SUNLIGHT":1,"WILDAX":31,"D19":2,"D20":8,"D SAFARI":2,"D SUPER":56,"DS20":4,"E-MEHARI":1,"FAMILIALE":1,"GSA":45,"GSX":4,"ID":55,"LNA":5,"PALLAS":9,"SAFARI":24}},"COLEMAN MILNE":{"n":651,"models":{"NORWOOD":306,"ROSEDALE":307}},"CUPRA":{"n":134610,"models":{"BORN":30957,"TAVASCAN":8848,"FORMENTOR":58193,"LEON":18067,"TERRAMAR":12981,"ATECA":5559}},"DACIA":{"n":299690,"models":{"SPRING":7786,"DUSTER":106099,"LOGAN":13742,"SANDERO":140407,"JOGGER":25940,"BIGSTER":5453}},"DAF":{"n":119,"models":{"33":11,"44":15,"46":3,"55":5,"66":12,"DAFFODIL":1}},"DAIMLER":{"n":4949,"models":{"LIMOUSINE":196,"SOVEREIGN":485,"MAJESTIC":95,"SUPER V8":141,"V8":803,"2.8":34,"3.6":34,"4.0":59,"4.2":170,"5.3":18,"CENTURY":6,"CONQUEST":206,"DOUBLE SIX":228,"DK 400":1,"DROP HEAD COUPE":11,"EAGLE":44,"LANDAULETTE":2,"ONE-O-FOUR":12,"SIX":60,"SP 250":550,"SUPER 8":61}},"DATSUN":{"n":1121,"models":{"120":41,"130":1,"140":10,"160":16,"180":19,"200":2,"240":317,"260":146,"280":93,"510":14,"720":3,"1000":5,"1200":24,"1400":7,"1600":5,"2000":1,"BLUEBIRD":20,"CEDRIC":1,"PATROL":3,"100A":18,"CHERRY":42,"LAUREL":23,"120A":11,"HS30":1,"MICRA":1,"2.8C":4,"SUNNY":32,"SKYLINE":4,"STANZA":7,"G620":8}},"DS":{"n":47483,"models":{"DS3":34568,"NO 4":41,"NO 8":80,"DS4":6205,"DS7":5225,"DS5":1187,"DS9":138}},"FERRARI":{"n":15115,"models":{"296":837,"360":593,"430":52,"458":1173,"488":1407,"575":116,"599":254,"612":141,"812":797,"TESTAROSSA":21,"F80":11,"LAFERRARI":22,"F430":863,"12CILINDRI":239,"AMALFI":55,"CALIFORNIA":1313,"DAYTONA":22,"F12":336,"F8":492,"FF":181,"GTC4":318,"MONZA":11,"PORTOFINO":785,"PUROSANGUE":388,"ROMA":806,"SA APERTA":1,"SF90":364}},"FIAT":{"n":756397,"models":{"124":2853,"125":15,"126":261,"127":110,"128":63,"130":24,"131":3,"132":12,"133":3,"252":39,"500":421266,"600":8279,"850":137,"1100":19,"1300":1,"1500":24,"1600":3,"2300":20,"BRAVO":2614,"DUCATO":61110,"GRANDE PANDA":1144,"DOBLO":38670,"E-DOBLO":56,"E-DUCATO":14,"SCUDO":9969,"E-SCUDO":68,"TEMPRA":11,"AUTO TRAIL":9501,"CROMA":58,"FIORINO":7429,"FREEDOM":52,"PUNTO":45898,"IDEA":152,"MAREA":42,"MULTIPLA":436,"PANDA":77310,"QUBO":3526,"REGATA":23,"ROLLER TEAM":4241,"SEDICI":673,"STILO":370,"SWIFT":7386,"TALENTO":2905,"TIPO":12574,"ULYSSE":77,"UNO":132,"ACE":13,"ADRIA":2302,"ARGENTA":5,"AUTO-SLEEPERS":297,"AUTO SLEEPERS":236,"AUTOCRUISE":60,"BAVARIA":1,"BENIMAR":1198,"BESSACARR":150,"BRAVA":31,"BURSTNER":481,"CARTHAGO":15,"C1-TOUR":5,"CAPRON CARADO":9,"SUNLIGHT":1048,"CARADO":586,"MALIBU":198,"CHAUSSON":490,"CI":124,"CITIVAN":1,"COMPASS":130,"COUPE":545,"DELFIN":3,"DETHLEFFS":543,"DREAMER":38,"ELDDIS":2736,"ELISEO":118,"BUCCANEER":6,"ETRUSCO":178,"FLEURETTE":7,"FULLBACK":2601,"FUSION":46,"GIOTTILINE":12,"GIOTTIVAN":21,"GLOBE TRAVELLER":4,"HOBBY":48,"HYMER":381,"HYMERCAR":316,"ITINEO":14,"KEA":3,"KNAUS":55,"LAIKA":58,"LUANO CAMP":61,"LYSEO":49,"MCLOUIS FUSION":41,"MIZAR":1,"MOBILVETTA":104,"NEW FIAT GT":12,"NEXXO":19,"NIESMANN+BISCHOFF":1,"PILOTE":462,"PRIMERO":157,"RAPIDO":1044,"RIMOR":179,"ROLLER":44,"SUN LIVING":179,"TRIBUTE":216,"TRIGANO":208,"WEINSBERG":162,"WESTFALIA":160,"WILDAX":142,"BARCHETTA":280,"BERLINETTA":7,"CINQUECENTO":200,"DINO":57,"MIRAFIORI":35,"COMFORT":3,"SUPER 1050":1,"SEICENTO":775,"STRADA":54,"TOPOLINO":1,"ULYSEE":5,"X1/9":345}},"FISKER":{"n":296,"models":{"OCEAN":280}},"FORD":{"n":5006504,"models":{"ALLIED":810,"ANGLIA":2586,"CAPRI":11747,"CORTINA":4895,"TRANSIT":446814,"EXPLORER":21707,"FOCUS":842814,"COLEMAN MILNE":101,"MONDEO":145635,"MUSTANG":27635,"PUMA":257718,"TOURNEO":58552,"TRANSIT CUSTOM":521503,"TRANSIT CONNECT":170475,"B-MAX":50539,"C-MAX":95640,"CARDINAL HEARSE":125,"CLASSIC":188,"CONSUL":1097,"COURIER":17,"ECOSPORT":106961,"EDGE":8225,"ESCORT":14962,"EXECUTIVE":23,"FIESTA":1258560,"FREEDOM":1261,"FUSION":39065,"GALAXY":45808,"GRANADA":1330,"GRAND C-MAX":31449,"INDEPENDENCE":3374,"JOURNEY":184,"KA":114742,"KA+":35350,"KUGA":368360,"MAVERICK":187,"ORION":295,"POPULAR":1931,"PREFECT":929,"PROCAB":20,"RANGER":171564,"S-MAX":59407,"SCORPIO":77,"SIERRA":2234,"SWIFT":3115,"THUNDERBIRD":253,"TRANSIT COURIER":33142,"TRANSIT TOURNEO":27,"ACE":8,"ADRIA":37,"AUTO TRAIL":2263,"AUTO SLEEPERS":44,"AUTO-TRAIL":153,"BAILEY":1807,"BENIMAR":1166,"BESPOKE LEISURE":8,"CAPRON CARADO":14,"SUNLIGHT":43,"CHAUSSON":1840,"CI":66,"COUGAR":287,"DETHLEFFS":28,"DREAMER":15,"ETRUSCO":11,"FLEURETTE":26,"GIOTTILINE":15,"ITINEO":5,"LAIKA":50,"LUANO CAMP":33,"MEDITERRANEO":42,"P100":207,"PILOTE":18,"RAPIDO":14,"RIMOR":239,"ROLLER TEAM":3409,"TRIGANO":23,"V6":1,"WELLHOUSE":19,"WESTFALIA":106,"WILDAX":40,"ZEPHYR":899,"F150":194,"TAURUS":24,"ZODIAC":779,"12M/15M":5,"17M/20M":2,"CORSAIR":405,"CROWN VICTORIA":65,"DORCHESTER":152,"GROSVENOR":3,"GT":73,"LTD":18,"MINSTER":3,"MONARCH":8,"PROBE":215,"RS 200":12,"SAPPHIRE":21,"SPORTKA":181,"STREETKA":1071}},"GEM":{"n":3,"models":{"EL":1}},"GENESIS":{"n":5226,"models":{"G80":247,"GV60":2722,"GV70":1731,"G70":240,"GV80":280}},"GINETTA":{"n":210,"models":{}},"GREAT WALL":{"n":770,"models":{"FUNKY CAT":35,"STEED":724}},"GWM":{"n":731,"models":{"ORA 03 GT":79,"ORA 03 PRO":208,"POER300":177,"GWM HAVAL JOLION PRO A":262}},"HONDA":{"n":900931,"models":{"E":8764,"INSIGHT":7902,"JAZZ":343689,"SUPER N":13,"ACCORD":18720,"CF70C":2,"CIVIC":236801,"CR-V":187450,"CR480R":1,"CRX":120,"FIT":1281,"FR-V":4511,"HR-V":60391,"PRELUDE":1006,"STEPWAGON":1747,"LEGEND":363,"ODYSSEY":346,"STREAM":304,"SHUTTLE":98,"CONCERTO":61,"CR-Z":3477,"GL1100D":3,"NC750":15,"NSX":311,"PF50MR2":1,"S660":55,"TN":76,"ZR-V SPORT":7296,"QUINTET":5,"ACTY":188,"ANC":1,"ATC185S":5,"ATC200B":3,"ATC70B":2,"C50ZAL":6,"C70C":1,"C90":2,"CB":5,"CBX":5,"COUPE":1,"CR125R":1,"CR250R":2,"FT500D":3,"GL1100A":1,"GL1100C":1,"GL1200A":2,"H100A":2,"H100S":3,"INSPIRE":2,"INTEGRA":591,"LOGO":210,"N":11,"N-BOX":2,"N-VAN":17,"N600T":3,"NS50D":4,"NS50MSB":1,"NT":1,"NT50F":1,"PA50DXV":6,"PX50":1,"RS125R":3,"S":67,"S2000":4026,"SPORTS":4,"TLM240R":14,"TOURING":2,"TRANSALP":1,"TRX250R":2,"TRX300FW":3,"TRX350G":2,"TRX":95,"VF750C":3,"XBR":9,"XBR500G":1,"XL250R":2,"XR500A":1,"Z50R":1,"Z600":5,"CBF":1,"CBR":1,"SXS 700":8,"TRX350D":1,"XR600R":2}},"HUMMER":{"n":203,"models":{"H2":37,"H3":81,"H1":2}},"HYSTER":{"n":13,"models":{}},"HYUNDAI":{"n":1163952,"models":{"1200":9,"1400":26,"INSTER":5872,"IONIQ":69905,"KONA":118715,"ACCENT":1021,"ELANTRA":67,"GETZ":13028,"I20":154481,"I30":95940,"I40":17357,"I800":6938,"ILOAD":1528,"IX20":27334,"IX35":44829,"MATRIX":2088,"PONY":15,"SANTA FE":39810,"SONATA":300,"STARIA":7,"TERRACAN":669,"TRAJET":175,"TUCSON":254136,"H100":59,"NEXO":14,"COUPE":3657,"I10":273966,"VELOSTER":2145,"BAYON":22070,"AMICA":3754,"ATOZ":97,"GENESIS":40,"GRANDEUR":13,"LANTRA":54,"PICK UP":10,"S-COUPE":10,"STELLAR":2,"X2":10,"XG":19}},"JAECOO":{"n":62019,"models":{"5":11812,"7":49518,"8":544}},"JAGUAR":{"n":350464,"models":{"240":805,"340":777,"420":348,"E TYPE":6075,"I-PACE":27971,"S TYPE":7063,"XJ SERIES":22636,"3.8":598,"E-PACE":34273,"EAGLE":939,"F-PACE":68078,"SOVEREIGN":1082,"X TYPE":13972,"XE SERIES":40654,"XF SERIES":83064,"XK SERIES":19784,"MK II":827,"MK IX":142,"F-TYPE":15548,"MK VII":120,"MK VIII":53,"MK X":49}},"JEEP":{"n":92963,"models":{"AVENGER":19602,"COMPASS":16187,"CHEROKEE":8849,"COMMANDER":443,"GRAND CHEROKEE":10201,"PATRIOT":997,"RENEGADE":27899,"WRANGLER":7517}},"JENSEN":{"n":1418,"models":{"INTERCEPTOR":608,"FF":54,"GT":34,"JENSEN-HEALEY":255,"S-V8":8,"SP":34}},"KGM":{"n":7226,"models":{"KORANDO":439,"TORRES":141,"TORRES K40":658,"MUSSO":3610,"REXTON":736,"ACTYON K50 AUTO":391,"TIVOLI":1251}},"KIA":{"n":1300468,"models":{"EV2":757,"EV3":17854,"EV4":4690,"EV5":4619,"EV6":19497,"EV9":5671,"NIRO":135296,"PV5":3363,"SOUL":23210,"CARENS":11847,"CEED":120262,"CERATO":345,"MAGENTIS":300,"OPTIMA":9761,"PICANTO":219477,"PRO CEED":7984,"PROCEED":10576,"RIO":93670,"SEDONA":3101,"SORENTO":38938,"SPORTAGE":423441,"STINGER":2068,"STONIC":57284,"VENGA":43624,"XCEED":40718,"K4":909,"MENTOR":4,"PRIDE":11,"SHUMA":15}},"KROSCHKE":{"n":5,"models":{}},"LAND ROVER":{"n":1080907,"models":{"88":9996,"90":6313,"109":1854,"110":2738,"127":49,"DEFENDER":163358,"RANGE ROVER":89186,"DISCOVERY":270511,"FREELANDER":95457,"RANGE ROVER EVOQUE":221468,"RANGE ROVER SPORT":145685,"RANGE ROVER VELAR":48551}},"LEAPMOTOR":{"n":10739,"models":{"B10":3033,"C10":5859,"T03":1847}},"LEVC":{"n":677,"models":{"TX":6,"VN5":655}},"LEXUS":{"n":207996,"models":{"CT":29505,"RZ":4705,"UX":24898,"IS":30131,"GS":6346,"LS":2580,"RX":38021,"SC":1472,"ES":6268,"LBX":15158,"LC":552,"LM":178,"NX":45099,"RC":2236,"LFA":5}},"LOTUS":{"n":17104,"models":{"ELAN":2708,"ELETRE":2792,"ELITE":303,"EMEYA":478,"ECLAT":396,"ELISE":4466,"2 ELEVEN":13,"CORTINA":32,"EMIRA":469,"EMIRA V6":1240,"ESPRIT":893,"EUROPA":397,"EVORA":718,"EXIGE":1216,"SEVEN":234}},"LYNK & CO":{"n":1,"models":{}},"MAHINDRA":{"n":36,"models":{"INDIAN":10}},"MASERATI":{"n":11947,"models":{"222":3,"430":5,"3200":183,"GHIBLI":3152,"GRANCABRIO":594,"GRANTURISMO":1264,"GRECALE FOLGORE":55,"LEVANTE":2907,"QUATTROPORTE":1061,"GRECALE":1315,"BITURBO":18,"BORA":14,"COUPE":382,"GRAN TURISMO":387,"GRANSPORT":86,"GT2 STRADALE S-A":1,"INDY":20,"KARIF":3,"KHAMSIN":14,"KYALAMI":6,"MC PURA":1,"MC12":1,"MC20":98,"MERAK":33,"MEXICO":7,"SHAMAL":5,"SPYDER":149}},"MAXUS":{"n":27929,"models":{"DELIVER":25338,"MIFA":91,"E TERRON 9 LUX AWD":217,"T90":1362,"T60 MAX AWD AUTO":904}},"MAZDA":{"n":578567,"models":{"2":136925,"3":105825,"5":6838,"6":48524,"121":33,"323":785,"600":1,"616":2,"626":182,"800":1,"818":2,"929":9,"1000":5,"1300":10,"1400":1,"1600":2,"1800":2,"MAZDA 6E":42,"MX-30":6453,"MX-5":83737,"B SERIES":1775,"CX-3":23906,"CX-5":90572,"CX-60":10254,"CX-7":669,"CX-80":1383,"DEMIO":450,"MPV":35,"PREMACY":108,"RX-8":1898,"RX-2":5,"RX-7":516,"E SERIES":145,"XEDOS":36,"CX-30":44171,"110S":3,"BONGO FRIENDEE A":42,"EUNOS":335,"FAMILIA":17,"MIATA":2,"MILLENIA":2,"MONTROSE":4,"MPS":113,"MX-3":118,"MX-6":86,"R SERIES":2,"RX-3":5,"RX-4":2,"TRIBUTE":48}},"MCLAREN":{"n":3173,"models":{"540C":73,"570GT":188,"570S":537,"600LT":285,"620R":8,"650S":54,"675LT":79,"720S":545,"750S":175,"765LT":86,"ARTURA":225,"ELVA":1,"GT":203,"MP4":177,"SENNA":32,"P1":4}},"MERCEDES":{"n":2054908,"models":{"190":2204,"200":6464,"300":2836,"307":11,"308":207,"310":60,"311":12,"312":278,"320":124,"350":811,"380":648,"400":6,"407":2,"408":11,"410":27,"412":41,"420":437,"450":441,"500":1263,"507":5,"508":22,"560":140,"600":55,"AMG CLASS":54636,"B CLASS":66046,"C CLASS":321750,"ECITAN":462,"EQA CLASS":33977,"EQB CLASS":19912,"EQC CLASS":17921,"EQE CLASS":4046,"EQS CLASS":2024,"EQV CLASS":859,"ESPRINTER":1935,"EVITO":767,"VITO":92459,"ECONIC":1,"A CLASS":378842,"CITAN":20682,"CLA CLASS":105712,"CLC CLASS":8152,"CLK CLASS":18745,"CLS CLASS":19273,"E CLASS":199342,"G CLASS":1528,"GL CLASS":2724,"GLA CLASS":113729,"GLB CLASS":23667,"GLC CLASS":100008,"GLE CLASS":37637,"GLS CLASS":3476,"ML CLASS":24183,"R CLASS":1326,"RAPIDO":2,"S CLASS":21088,"SL CLASS":15421,"SLC CLASS":7936,"SLK CLASS":47300,"SPRINTER":231953,"V CLASS":12918,"VANEO":215,"VIANO":3864,"X CLASS":3491,"AUTO-SLEEPERS":54,"BURSTNER":1,"DETHLEFFS":5,"HYMER":334,"LUNAR":4,"WESTFALIA":41,"CL CLASS":2001,"CLE CLASS":3135,"COLEMAN MILNE":174,"M8":1,"MCLAREN":5,"SLR MCLAREN":15,"SLS CLASS":235}},"MERCEDES-BENZ":{"n":40157,"models":{"AMG EQE CLASS":92,"CLA CLASS":11427,"ECITAN":693,"EQA CLASS":2446,"EQB CLASS":2216,"EQE CLASS":4104,"EQS CLASS":67,"EQV CLASS":99,"SPRINTER":2376,"G CLASS":862,"GLB CLASS":1253,"GLC CLASS":131,"EVITO":167,"V CLASS":2117,"ADRIA":1,"BOECKER SPRINTER":1,"C TOUR":16,"CARTHAGO":5,"CITAN":2738,"FLEURETTE":1,"KABE":9,"MALIBU":16,"THEAULT":5,"WEINSBERG":23,"E CLASS":2633,"GLE CLASS":1270,"A CLASS":435,"AMG C CLASS":375,"AMG CLA CLASS":70,"AMG CLE CLASS":30,"AMG G CLASS":734,"AMG GLC CLASS":548,"AMG GLE CLASS":199,"GLS CLASS":3,"S CLASS":473,"AMG A CLASS":19,"AMG GT CLASS":235,"AMG SL CLASS":12,"SL CLASS":7,"WILCOX":2,"C CLASS":705,"AMG E CLASS":165,"CLE CLASS":867,"COLEMAN MILNE":7}},"MG":{"n":463176,"models":{"3":55715,"4":50442,"5":15155,"6":1097,"1100":106,"1300":102,"A":1811,"B":24811,"CYBERSTER":698,"IM5":2157,"IM6":1267,"S5":8699,"S6":1473,"MGF":3853,"ZS":138005,"ZT":1503,"MIDGET":9023,"TD/TF":818,"ZR":1314,"HS":125034,"C":1203,"GS":2599,"MAESTRO":69,"MAGNETTE":789,"METRO":151,"TF":7106,"MONTEGO":20,"ROADSTER":1078,"RV8":393,"S9":1371}},"MIA":{"n":7,"models":{"C":3,"U2":2}},"MICROCAR":{"n":449,"models":{"M-GO":357,"M-8":18,"MC1":63,"MC2":1,"VIRGO":6}},"MINI":{"n":904817,"models":{"ACEMAN":9687,"COUNTRYMAN":178685,"COOPER":514755,"JOHN COOPER WORKS":23760,"CLUBMAN":61309,"ONE":93330,"ROADSTER":5456,"PACEMAN":9115,"CLUBVAN":767,"CHALLENGE":182,"FIRST":4761,"GT":609,"INSPIRED":86,"PADDY HOPKIRK":76}},"MITSUBISHI":{"n":239291,"models":{"3000":116,"I-MIEV":142,"ASX":26304,"CANTER":345,"CARISMA":379,"CHALLENGER":45,"COLT":16028,"DELICA":116,"GRANDIS":622,"L200":70544,"L300":96,"LANCER":5910,"OUTLANDER":66891,"PAJERO":145,"SHOGUN":22580,"SPACE STAR":728,"SPACE WAGON":75,"GALANT":126,"SIGMA":4,"LEGNUM":10,"MIRAGE":10534,"CHARIOT":1,"CORDIA":2,"ECLIPSE":11354,"FTO":34,"I CITY":3,"I":102,"SPACE RUNNER":14,"STARION":22,"MINICAB TRUCK":57}},"MOKE AUTOMIBILI":{"n":43,"models":{}},"MORGAN":{"n":6807,"models":{"4/4":2019,"AERO 8":157,"AERO":50,"MIDSUMMER AUTO":4,"PLUS 4":78,"PLUS 6":196,"PLUS 8":613,"PLUS FOUR":1611,"PLUS SIX AUTO":76,"ROADSTER":494,"SPORTS":60}},"MORRIS":{"n":30028,"models":{"10":36,"440":23,"575":44,"1100":480,"1300":129,"1800":86,"2200":10,"MINI":4397,"MINOR":14572,"MARINA":401,"OXFORD":1038,"6CWT":432,"1.0":6,"1/2 TON VAN":44,"7CWT":10,"8CWT":81,"COWLEY":503,"ISIS":47,"ITAL":65,"1.3":1}},"NISSAN":{"n":1854830,"models":{"100":70,"200":654,"280":2,"300":227,"350":3347,"370":2080,"720":3,"ARIYA":14244,"DYNAMO":9,"NV200":28167,"LEAF":59258,"INTERSTAR":9388,"MICRA":215176,"CABSTAR":3816,"TOWNSTAR":7316,"ALMERA":8494,"BLUEBIRD":174,"NAVARA":57107,"ELGRAND":1429,"FAIRLADY":42,"INFINITI":8,"JUKE":408343,"LUNAR":4,"MURANO":466,"NOTE":133276,"NT400":3467,"NV300":3072,"NV400":7190,"PATHFINDER":3481,"PATROL":597,"PRIMASTAR":19514,"PRIMERA":1800,"PULSAR":19633,"QASHQAI":685894,"SAFARI":3,"SERENA":469,"SUNNY":311,"TERRANO":707,"URVAN":16,"X-TRAIL":107506,"D21":79,"D22":704,"KUBISTAR":623,"NP300":4494,"NV250":2131,"SINGLE CAB":51,"VANETTE":162,"CUBE":1094,"MAXIMA":50,"SILVIA":390,"CHERRY":32,"GT-R":2036,"LAUREL":23,"MARCH":75,"PIXO":9640,"PRAIRIE":25,"QX":3,"SKYLINE":568,"STAGEA":9,"STANZA":4,"NT100":4}},"OMODA":{"n":41634,"models":{"5":1275,"7":2429,"9":1,"5 COMFORT AUTO":1083,"E5 COMFORT":9537,"E5 KNIGHT":295,"5 KNIGHT AUTO":5648,"5 NOBLE AUTO":16218,"9 NOBLE PHEV AUTO":5080}},"ORA":{"n":2054,"models":{"03 GT":10,"03 PRO +":258,"03 PURE +":834,"07 GT 4X4":1,"07 PRO":1,"07 PURE":2,"FUNKY CAT":948}},"OTHER AGRIC/CONSTRUCTIONAL":{"n":1614,"models":{}},"OTHER BRITISH":{"n":62284,"models":{}},"OTHER COUNTRIES":{"n":918,"models":{}},"OTHER ITALIAN":{"n":1907,"models":{}},"OTHER US/AUST/CAN":{"n":1347,"models":{}},"PEUGEOT":{"n":1590929,"models":{"104":16,"106":3308,"107":95673,"108":73462,"204":10,"205":2531,"206":25004,"207":88374,"208":256000,"253":41,"304":98,"305":40,"306":2549,"307":15274,"308":122287,"309":268,"403":26,"404":37,"405":192,"406":1870,"407":4837,"408":6220,"504":125,"505":36,"508":16399,"604":9,"605":15,"607":107,"806":66,"807":488,"1007":1119,"2008":204886,"3008":176002,"4007":826,"5008":59765,"ALLIED":321,"TRAVELLER":3745,"ION":279,"PARTNER":169788,"RIFTER":18521,"BOXER":104404,"E-BOXER":19,"EXPERT":83196,"AUTO SLEEPERS":815,"BARON":23,"BIPPER":14135,"E7":86,"ELDDIS":4445,"EUROBUS":58,"EUROTAXI":71,"HORIZON":7471,"INDEPENDENCE":1610,"PLA":3,"PREMIER":272,"RCZ":8960,"AUTOCRUISE":57,"BAILEY":444,"CAPRON CARADO":19,"CHAUSSON":54,"COMPACT":2,"COMPASS":171,"GIOTTILINE":25,"GIOTTIVAN":63,"ITINEO":13,"MCLOUIS":9,"RAPIDO":9,"S8":19,"SUNLIGHT":3,"THEAULT":41,"SATELIS":1}},"PIONEER":{"n":2,"models":{}},"POLESTAR":{"n":57344,"models":{"1":1,"2":37914,"3":3101,"4":16318}},"PORSCHE":{"n":243309,"models":{"718":14572,"911":57606,"918":34,"924":967,"928":774,"944":2094,"968":393,"BOXSTER":24128,"CAYENNE":40130,"MACAN":56656,"TAYCAN":22354,"CARRERA":1081,"PANAMERA":8640,"CAYMAN":9062,"GT":151}},"RELIANT":{"n":2370,"models":{"KITTEN":184,"REBEL":49,"SCIMITAR":1648,"21 E":8,"SUPERVAN":9,"PETROL TRICYCLE":9,"REGAL":81,"ROBIN":11,"SABRE":27,"FOX":38}},"RENAULT":{"n":1170091,"models":{"4":3342,"5":16441,"6":10,"7":5,"8":58,"9":43,"10":12,"11":51,"12":50,"14":6,"15":11,"16":60,"17":26,"18":21,"19":79,"20":8,"21":37,"25":22,"30":8,"50":2,"ADRIA":64,"FLUENCE":26,"KANGOO":62070,"MASTER":72402,"MEGANE":87630,"SCENIC":37620,"TWIZY":406,"ZOE":26849,"TRAFIC":166664,"B110":2,"CAPTUR":192411,"CLIO":313288,"ESPACE":685,"GRAND SCENIC":17090,"GRAND ESPACE":1182,"MODUS":9561,"GRD MODUS":1037,"KADJAR":64577,"KOLEOS":3345,"LAGUNA":5610,"TWINGO":20934,"VEL SATIS":46,"BURSTNER":7,"CARAVELLE":38,"EXTRA":31,"LUNAR":1,"MASCOTT":1,"RIMOR":12,"SAFRANE":24,"THEAULT":30,"WILDAX":1,"WIND ROADSTER":1704,"AVANTIME":110,"ARKANA":18598,"AUSTRAL":17420,"RAFALE":2373,"SYMBIOZ":18268,"A610":12,"FUEGO":28,"GORDINI":29,"GTA":57,"SPIDER":33}},"RENAULT TRUCKS":{"n":20531,"models":{"TRAFIC":2616,"D":1,"MASTER":16880,"MAXITY":11}},"REVA":{"n":145,"models":{"G-WIZ":144}},"RILEY":{"n":4178,"models":{"2.5":270,"1.5":803,"4/72":66,"2.6":28,"4/68":24,"ELF":417,"KESTREL":121,"LYNX":67,"PATHFINDER":51}},"ROLLS ROYCE":{"n":10564,"models":{"ROLLS ROYCE":262,"WRAITH":510,"SILVER SERAPH":160,"FLYING SPUR":9,"SILVER DAWN":40,"CORNICHE":57,"CULLINAN":900,"DAWN":422,"GHOST":999,"PARK WARD":8,"PHANTOM":766,"SILVER SHADOW":20,"SILVER SPIRIT":160,"SILVER SPUR":99}},"ROVER":{"n":29143,"models":{"25":1857,"45":1136,"60":152,"75":5048,"80":187,"90":256,"95":178,"3500":1466,"MINI":8040,"RANGE ROVER":1618,"100 SERIES":1383,"200 SERIES":1311,"2000 SERIES":1049,"3 LITRE":284,"3.5 LITRE":631,"400 SERIES":472,"600 SERIES":408,"800 SERIES":241,"MAESTRO":99,"METRO":423,"MONTEGO":43,"STREETWISE":226,"CITYROVER":37,"COUPE":3,"STERLING":102,"V8":12,"VITESSE":15}},"ROYAL ENFIELD":{"n":2,"models":{}},"SEAT":{"n":600899,"models":{"MII":17850,"ALHAMBRA":21945,"ALTEA":9840,"ARONA":80397,"AROSA":1284,"ATECA":70208,"CORDOBA":77,"EXEO":3604,"IBIZA":203907,"INCA":76,"LEON":174667,"MALAGA":8,"TARRACO":12110,"TOLEDO":4661,"TERRA":5,"MARBELLA":13}},"SECMA":{"n":41,"models":{"F16":4,"FUN":10}},"SHINERAY":{"n":6735,"models":{"EX5":2657,"STARRAY":4040}},"SKODA":{"n":1006204,"models":{"105":3,"120":28,"130":14,"136":7,"CITIGO":50170,"ELROQ":17119,"ENYAQ":46948,"FABIA":241165,"FELICIA":635,"KAMIQ":58196,"KAROQ":98719,"KODIAQ":80193,"MB":1,"OCTAVIA":210353,"RAPID":20036,"ROOMSTER":15714,"S110":13,"SCALA":22315,"SUPERB":71866,"YETI":71393,"COMBI":1,"ESTELLE":8,"FAVORIT":57,"S100":7}},"SKYWELL":{"n":122,"models":{"BE11":121}},"SMART":{"n":86060,"models":{"1":3448,"3":1129,"5":481,"FORFOUR":23403,"FORTWO":52017,"CITY":3289,"CROSSBLADE":18,"ROADSTER":1881}},"SSANGYONG":{"n":25741,"models":{"KORANDO":8000,"KYRON":65,"MUSSO":4313,"REXTON":3613,"RODIUS":2206,"TIVOLI":7507}},"SUBARU":{"n":56152,"models":{"282":1,"283":1,"284":114,"OUTBACK":9250,"SOLTERRA":853,"UNCHARTED":2,"FORESTER":15800,"IMPREZA":12034,"LEGACY":3456,"XV":6998,"TRIBECA":115,"CROSSTREK":1455,"1.6":1,"1.8":12,"4WD":2,"BRZ":841,"DL":2,"GFT":1,"JUSTY":493,"LEVORG":726,"SVX":30,"VIVIO":2,"WRX":1520,"PICK UP":7,"SAMBAR":7,"SUMO":2}},"SUZUKI":{"n":478165,"models":{"E VITARA":2596,"CARRY":3056,"GRAND VITARA":14916,"GSX":1,"JIMNY":23247,"SAMURAI":137,"SPLASH":15469,"SWIFT":157110,"SX":48422,"VITARA":82358,"ALTO":41094,"CELERIO":26170,"IGNIS":34363,"KIZASHI":251,"LIANA":642,"WAGON R+":5082,"BALENO":6244,"S-CROSS":8666,"SWACE":4388,"CAPPUCCINO":152,"HUSTLER":9,"LJ":33,"SA":1,"SC":21,"SJ":269,"X-90":93,"XN85":1,"RF":1,"SK":34,"ST":3,"SUPERCARRY":108,"TX":6,"ACROSS":1084}},"TATA":{"n":50,"models":{"SAFARI":4,"GURKHA":1,"LOADBETA":19,"TL":12}},"TESLA":{"n":299939,"models":{"MODEL 3":144288,"MODEL S":9883,"MODEL X":5911,"MODEL Y":139760,"ROADSTER":39}},"TOYOTA":{"n":1951280,"models":{"1000":4,"2000":2,"BZ4X":12910,"C-HR":146015,"CROWN":375,"LAND CRUISER":20421,"MIRAI":79,"MR2":7664,"PREVIA":2650,"PROACE":44046,"URBAN CRUISER":4557,"HILUX":92904,"4-RUNNER":128,"AURIS":134509,"AVENSIS":46060,"AYGO":305212,"CAMRY":1286,"CARINA":507,"CELICA":6830,"COROLLA":159030,"CORONA":38,"CRESSIDA":15,"DYNA":1332,"ESTIMA":5355,"GRANVIA":332,"HARRIER":17,"HIACE":10501,"LITE ACE":17,"LITEACE":31,"LUCIDA":6,"PICNIC":149,"PRIUS":126938,"RAV4":134724,"STARLET":2259,"TOWNACE":60,"VERSO":24792,"YARIS":575225,"ALPHARD":1333,"AVALON":4,"IQ":15772,"SOARER":34,"SUPRA":2139,"VELLFIRE":1812,"AQUA":711,"CAVALIER":2,"CENTURY":44,"FJ CRUISER":131,"HIGHLANDER":1194,"NOAH":2122,"SIENTA":179,"SPRINTER":14,"VITZ":778,"CELSIOR":15,"ALTEZZA":53,"ARISTO":14,"GR YARIS":4978,"GR86":1417,"GT86":6075,"IPSUM":41,"MARK II":29,"MODEL F":4,"PASEO":111,"SPACE CRUISER":13,"TERCEL":15,"VISTA":3,"WILL VI":17}},"TRIUMPH":{"n":30517,"models":{"1300":188,"1500":123,"2000":708,"2500":205,"GT6":1133,"SPITFIRE":4603,"STAG":5915,"TR6":4016,"VITESSE":1635,"HERALD":2606,"TR3":975,"2.5":190,"TR7":1477,"TR8":65,"ACCLAIM":154,"DOLOMITE":1034,"TROPHY":1,"TRIDENT":3,"TIGER":2,"TOLEDO":135,"TR2":401,"TR4":1994,"TR5":495}},"VAUXHALL":{"n":2941972,"models":{"2300":5,"ASTRA":525109,"COMBO":124687,"CORSA":905718,"FRONTERA":17961,"GRANDLAND":110698,"MOKKA":306392,"VIVARO":268044,"MOVANO":63282,"ADAM":53947,"AGILA":29173,"ALLIED":13,"ALLIED VENTURE":333,"ANTARA":14558,"ASTRAVAN":2133,"BELMONT":9,"CARLTON":111,"CASCADA":2547,"CAVALIER":987,"CORSAVAN":443,"CROSSLAND":83963,"FIRENZA":96,"INSIGNIA":152702,"MAGNUM":31,"MERIVA":68053,"MONTEREY":88,"NOVA":746,"OMEGA":617,"SIGNUM":600,"TIGRA":4017,"VECTRA":15941,"VICTOR":830,"VIVA":37137,"ZAFIRA":143404,"ARENA":22,"ASTRAMAX":8,"BRAVA":225,"MIDI":29,"CALIBRA":323,"CRESTA":492,"MONARO":338,"SENATOR":50,"VXR8":362,"CHEVETTE":328,"LOTUS":69,"ROYALE":33,"SINTRA":5,"SPORTS":13,"VELOX":267,"VENTORA":52,"VICEROY":11,"VISCOUNT":35,"VX":463,"VX220":302,"VXR":1,"WYVERN":88,"RASCAL":134,"AMPERA":1049}},"VOGELE":{"n":1,"models":{}},"VOLKSWAGEN":{"n":3593654,"models":{"181":34,"411":20,"412":49,"640":15,"800":4459,"1000":3411,"1100":48,"1200":4698,"1300":768,"1303":159,"1500":492,"1600":254,"BEETLE":40944,"GOLF":900058,"UP":129063,"TRANSPORTER":353145,"ID BUZZ":20505,"ID3":54383,"ID4":39795,"ID5":12299,"ID7":12804,"KARMANN GHIA":864,"VENTO":67,"MOTOR CARAVAN":5223,"PICK-UP":88,"A VARIANT":2,"ARTEON":10869,"BORA":3378,"CADDY":156761,"CALIFORNIA":15923,"CARAVELLE":14636,"CC":12176,"CLIPPER":13,"CRAFTER":89467,"EOS":9139,"FOX":8560,"GRAND CALIFORNIA":431,"JETTA":9722,"KOMBI":232,"LT":4436,"LUPO":4007,"MULTIVAN":6508,"PASSAT":159881,"PHAETON":563,"POLO":664237,"SCIROCCO":41601,"SHARAN":27114,"SYNCRO":75,"T-CROSS":56798,"T-ROC":168200,"TAYRON":7965,"TIGUAN":336241,"TOUAREG":38634,"TOURAN":59689,"ADRIA":4,"AMAROK":26981,"AUTO SLEEPERS":3,"BESPOKE LEISURE":13,"CORRADO":940,"DELIVERY VAN":1323,"DERBY":62,"DETHLEFFS":3,"ERIBA":64,"JERBA":107,"K 70":17,"KNAUS":17,"MICROBUS":199,"SANTANA":9,"T-SPORTER":85,"TARO":17,"TL":1,"WEINSBERG":19,"WESTFALIA":57,"VARIANT":72,"MELLOR CRAFTER":1,"TAIGO":30372,"URBAN":11036,"XL1":12}},"VOLVO":{"n":762244,"models":{"66":14,"121":130,"122":196,"123":56,"131":101,"132":13,"133":43,"142":13,"144":93,"145":47,"164":49,"221":32,"240":1066,"244":130,"245":75,"260":14,"262":20,"264":13,"265":11,"340":148,"343":19,"345":12,"360":60,"363":4,"365":16,"440":95,"460":28,"480":131,"740":576,"760":111,"850":1265,"940":1971,"960":358,"1800":302,"C40":6864,"EC40":798,"ES90":169,"EX30":23764,"EX40":6630,"EX60":3,"EX90":1330,"XC40":181108,"C30":17762,"C3O":8,"C70":5507,"S40":12197,"S60":17264,"S70":321,"S80":5203,"S90":7186,"V40":90725,"V50":21628,"V60":42107,"V70":33147,"V90":17498,"XC90":92691,"XC60":151663,"XC70":14709,"P1800":145,"T5":1,"T6":1}},"WESTFIELD":{"n":964,"models":{}},"XPENG":{"n":1673,"models":{"G6 LONG RANGE":1335,"G6":137,"G6 STANDARD RANGE":194}},"AC (ELECTRIC)":{"n":184,"models":{}},"ADDAX":{"n":20,"models":{"ELECTRA":7,"MT":12}},"ALKE":{"n":65,"models":{"ATX":65}},"ARRIVAL":{"n":1,"models":{"VAN":1}},"BD":{"n":25,"models":{"DUCATO":25}},"CATERPILLAR":{"n":1503,"models":{}},"CENNTRO":{"n":3,"models":{"METRO":3}},"CLARK":{"n":11,"models":{}},"CLUB CAR URBAN":{"n":4,"models":{}},"COVENTRY CLIMAX":{"n":15,"models":{}},"CROMPTON (LEYLAND)":{"n":101,"models":{}},"CTM":{"n":1,"models":{}},"DFSK":{"n":529,"models":{"EC31":3,"EC35":206,"LOADHOPPER":205,"C31":2,"C32":1,"C35":3,"K01H":16}},"DOUGLAS":{"n":69,"models":{}},"EAGLE":{"n":30,"models":{"EG":8}},"ELECTRICARS":{"n":37,"models":{}},"ETESIA":{"n":16,"models":{"ET LANDER":14}},"FARIZON":{"n":316,"models":{"SV L1H1":297,"V7E":18}},"GARIA":{"n":9,"models":{}},"GOUPIL":{"n":230,"models":{"G2":5,"G3":17,"G4":35}},"HARBILT ELECTRIC":{"n":59,"models":{}},"HSUN":{"n":173,"models":{"HS 500 SERIES":2,"HS 1 SERIES":1,"HS 200 SERIES":14,"HS5D":145}},"ISUZU":{"n":62155,"models":{"BIG.E":2,"D-MAX":47635,"D-MAX V-CROSS":7543,"BIGHORN":30,"RODEO":4757,"TROOPER":1395,"PICK-UP":93,"PIAZZA":8}},"IVECO":{"n":48415,"models":{"DAILY":46270,"35.10":27,"35.12":14,"35.8":3,"35C15":13,"EUROCARGO":4,"STRALIS":9,"TURBODAILY":16}},"JCB":{"n":1779,"models":{"8026":1,"16C":148,"19C":10,"3STH":307,"15C":1,"1T":43,"1THT":8,"26C-1":2,"2TST":1,"3FTH":106,"3TFT":9,"3TFTH":2,"3TSTH":21,"3TSTM":6,"GH":1,"WMAX":13,"WRKMAX":3}},"JOHN ALLEN":{"n":1,"models":{}},"JOHN DEERE":{"n":372,"models":{"TE SERIES":1,"2000 SERIES":5,"6000 SERIES":1,"800 SERIES":82,"HPX SERIES":12,"TX SERIES":1,"XUV SERIES":37}},"JONWAY":{"n":18,"models":{"EVC":11}},"JUNGHEINRICH":{"n":1,"models":{}},"LANCIA":{"n":2182,"models":{"2000":32,"BERLINA":3,"BETA":222,"COUPE":20,"CPE":15,"DEDRA":4,"DELTA":281,"FLAMINIA":69,"FLAVIA":88,"FULVIA":542,"GAMMA":36,"HF":2,"HPE":20,"MONTECARLO":55,"PRISMA":2,"SPYDER":10,"THEMA":22,"TREVI":3,"Y10":9}},"LANSING LINDE":{"n":11,"models":{}},"LDV":{"n":5929,"models":{"V80":1999,"200 SERIES":232,"400 SERIES":883,"CUB":35,"MAXUS":2575}},"LIGIER":{"n":14,"models":{}},"LINHAI":{"n":9,"models":{"LH50":1,"LH800":1}},"LVTONG":{"n":233,"models":{"S2":206,"LVTONG":2}},"MAN":{"n":17821,"models":{"TGE":17008,"KNAUS":6,"WESTFALIA":36}},"MARSHELL":{"n":11,"models":{"STAR EV":1}},"MELEX":{"n":1,"models":{}},"MITSUBISHI FUSO":{"n":2574,"models":{"CANTER":2532}},"MODEC":{"n":2,"models":{}},"MULLEN":{"n":3,"models":{"MULLEN GO":3}},"OTHER ELECTRIC":{"n":189,"models":{}},"PAXSTER":{"n":96,"models":{"EDV 2001":84,"PAXSTER":11}},"PIAGGIO":{"n":333,"models":{"APE":16,"PORTER":295,"VESPA":1,"C1A0 C7V":4}},"POLARIS":{"n":1261,"models":{"RANGER":638,"RZR":48,"PREDATOR":2,"GENERAL":5,"OUTLAW":1,"SCRAMBLER":7,"SPORTSMAN":31}},"QUADZILLA":{"n":21,"models":{"300":2,"400":1,"CF 500":9}},"RANSOME":{"n":37,"models":{}},"SCAMMELL":{"n":344,"models":{}},"SILENCE":{"n":1,"models":{"S SERIES":1}},"SMITHS":{"n":51,"models":{}},"STAR EV":{"n":9,"models":{"CAPELLA":7,"SIRIUS":2}},"TORO":{"n":6,"models":{}},"VESPA (DOUGLAS)":{"n":12,"models":{}},"W+E":{"n":24,"models":{}},"WACKER NEUSON":{"n":234,"models":{"DW15":7,"1000 SERIES":128,"3000 SERIES":3,"DW10":55,"DW":38}},"YAMAHA":{"n":1218,"models":{"YFM":91,"YFZ":24,"YXZ":1,"YZ":4}},"ZHENHUA":{"n":2,"models":{}},"AC":{"n":197,"models":{}},"ACCESS":{"n":5,"models":{}},"ALBION":{"n":284,"models":{}},"ALPINA":{"n":249,"models":{}},"AM GENERAL":{"n":35,"models":{}},"ASQUITH":{"n":3,"models":{}},"AVELING BARFORD":{"n":47,"models":{}},"BEDFORD":{"n":4025,"models":{"6":52,"8":17,"10":23,"97":23,"99":51,"ASTRAVAN":2,"ASTRA":14,"BRAVA":6,"MIDI":7,"BEAGLE":3,"CHEVANNE":7,"KB26":3}},"BMC":{"n":9,"models":{}},"BRISTOL (BLMC)":{"n":495,"models":{}},"BUICK":{"n":752,"models":{"ELECTRA":29,"ENCORE AUTO":2,"LE SABRE":39,"RIVIERA":107,"SPECIAL":65,"WILDCAT":4}},"BULTACO":{"n":1,"models":{}},"CARBODIES":{"n":9,"models":{"TAXI":6}},"CASE":{"n":42,"models":{}},"CATERHAM":{"n":3054,"models":{"21":11}},"CHAMP":{"n":4,"models":{}},"CHEVROLET GMC":{"n":5500,"models":{"BLAZER":43,"CAMARO":800,"CHEVELLE":61,"CORVETTE":1699,"IMPALA":157,"SILVERADO":18,"BELAIR":301,"BISCAYNE":17,"CHEVY":12,"LACETTI":1,"TAHOE":5,"VEGA":3}},"CHRYSLER":{"n":16104,"models":{"180":5,"300":139,"300C":3120,"DELTA":394,"GRAND VOYAGER":3642,"NEON":86,"PT CRUISER":1412,"SEBRING":226,"VOYAGER":484,"YPSILON":3955,"CROSSFIRE":1580,"2 LITRE":5,"ALPINE":12,"AVENGER":29,"CH":2,"CHARGER":5,"HORIZON":1,"HUNTER":1,"NEW YORKER":20,"REGAL":4,"STREET CRUISER":15,"SUNBEAM":49,"TOWN & COUNTRY":5,"VALIANT":6,"VIPER":13}},"COLT":{"n":82,"models":{"1200":1,"1400":8,"GALANT":3,"SHOGUN":3,"CELESTE":9,"CORDIA":1,"LANCER":23,"SAPPORO":20,"SIGMA":5,"STARION":3}},"COMMER":{"n":751,"models":{}},"COUNTY COMM CARS":{"n":13,"models":{}},"DAEWOO":{"n":913,"models":{"KORANDO":5,"MUSSO":26,"ESPERO":6,"KALOS":252,"LACETTI":48,"LANOS":87,"LEGANZA":10,"MATIZ":422,"NEXIA":8,"NUBIRA":22,"TACUMA":23}},"DAIHATSU":{"n":12317,"models":{"CHARADE":800,"F50":24,"FOURTRAK":1275,"F55":7,"HI-JET":722,"CHARMANT":1,"MATERIA":486,"SIRION":4448,"TERIOS":2776,"EXTOL":197,"APPLAUSE":2,"COPEN":991,"CUORE":136,"DOMINO":3,"F20":8,"GRAND MOVE":14,"MIRA":22,"MOVE":31,"SPORTRAK":111,"YRV":79,"MIDGET":1,"S70":1}},"DAVID BROWN":{"n":296,"models":{}},"DENNIS":{"n":125,"models":{}},"DODGE":{"n":6638,"models":{"1100":11,"AVENGER":129,"CALIBER":532,"JOURNEY":323,"NITRO":872,"SRT":34,"RAM 1500":346,"S35":2,"DURANGO":6}},"DUKAR":{"n":1,"models":{}},"FORDSON":{"n":834,"models":{}},"FSO CARS":{"n":30,"models":{"125":9,"CARO":3,"POLONEZ":7,"PICK-UP":7}},"GENERAL MOTORS":{"n":145,"models":{}},"HILLMAN":{"n":3118,"models":{"MINX":1072,"SUPER MINX":255,"AVENGER":273,"HUNTER":116,"HUSKY":133,"IMP":742}},"HOLDEN":{"n":160,"models":{"GTS":8,"GRANGE":1,"MALOO":1}},"HUMBER":{"n":1605,"models":{"HAWK":303,"SCEPTRE":347,"SNIPE":306,"IMPERIAL":62}},"INEOS":{"n":3118,"models":{"GRENADIER":3060}},"INFINITI":{"n":8769,"models":{"EX30":80,"EX37":27,"FX30":314,"FX50":81,"M30":36,"Q30":4491,"Q50":2136,"Q70":327,"QX30":284,"QX50":58,"QX70":358,"M35H":187,"FX37":33,"G37":131,"M37":11,"Q60":144}},"INT. HARVESTER":{"n":155,"models":{}},"IRIS.BUS":{"n":47,"models":{"DAILY":18}},"ISUZU TRUCKS":{"n":11386,"models":{"GRAFTER":10629,"FORWARD":10,"NKR":665,"NPR":48,"NQR":3}},"IVECO-FORD":{"n":148,"models":{"DAILY":5}},"JAGUAR LAND ROVER":{"n":3,"models":{}},"KUBOTA":{"n":669,"models":{"RTV SERIES":349}},"LEYLAND":{"n":376,"models":{"ROADRUNNER":1}},"LEYLAND AEC":{"n":119,"models":{}},"LEYLAND CARS":{"n":1657,"models":{"MINI":1414,"MAXI":33,"PRINCESS":23}},"LEYLAND DAF":{"n":96,"models":{"200":17,"400":25,"FA":6,"FAD":1,"FT 80":1,"ROADRUNNER":1,"FT":1}},"LEYLAND REDLINE":{"n":35,"models":{}},"LINCOLN":{"n":503,"models":{"TOWN CAR":57,"LS V8":1}},"LONDON TAXIS INT":{"n":15,"models":{"LONDON TAXIS INT. TX1":3,"LONDON TAXIS INT. TX4":1}},"MANITOU":{"n":39,"models":{}},"MARSHALL":{"n":45,"models":{}},"MASSEY FERGUSON":{"n":1246,"models":{}},"MCC":{"n":1685,"models":{"SMART":1633}},"NILSSON":{"n":1,"models":{}},"NUFFIELD":{"n":118,"models":{}},"OLDSMOBILE":{"n":317,"models":{"DELMONT":1,"DELTA":8,"F85":2,"TORONADO":13}},"OPEL":{"n":1461,"models":{"ASTRA":27,"CORSA":37,"INSIGNIA":28,"VECTRA":3,"ZAFIRA":27,"ASTRAVAN":1,"COMBO":2,"MOVANO":4,"VIVARO":2,"MONZA":87,"AGILA":2,"ASCONA":43,"COMMODORE":17,"COMMODRE":2,"DIPLOMAT":1,"GT":48,"KADETT":106,"KAPITAN":8,"MANTA":368,"OLYMPIA":7,"OMEGA":1,"REKORD":31,"SENATOR":6}},"OTHER GERMAN":{"n":248,"models":{}},"PANTHER":{"n":279,"models":{"KALLISTA":33}},"PINZGAUER":{"n":33,"models":{}},"PLYMOUTH":{"n":424,"models":{"PROWLER":7}},"REGENT":{"n":10,"models":{}},"SAAB":{"n":34480,"models":{"90":17,"95":65,"96":376,"97":9,"99":219,"900":1733,"9000":411,"9-3":25844,"9-5":5405,"SONETT":16}},"SANTANA":{"n":50,"models":{"PS10":45}},"SAVIEM":{"n":22,"models":{}},"SIMCA":{"n":135,"models":{"1000":19,"1100":21,"1200":3,"1204":1,"1300":2,"1301":4,"1500":3,"1501":9,"MATRA":7}},"STEYR":{"n":70,"models":{}},"SUNLIGHT":{"n":249,"models":{"I67":2,"I68":6,"I69":9}},"TALBOT":{"n":4615,"models":{"1100":5,"AVENGER":34,"EXPRESS":3636,"ALPINE":22,"HORIZON":22,"MATRA":3,"SAMBA":31,"SOLARA":19,"SUNBEAM":272,"TAGORA":2}},"THWAITES":{"n":1142,"models":{"MACH":30}},"TOMOS":{"n":2,"models":{}},"TVR":{"n":5533,"models":{"280":88,"290":228,"400":22,"450":6,"CHIMAERA":2092,"GRIFFITH":587,"TUSCAN":690,"CERBERA":323,"SAGARIS":100,"T350":196,"TAMORA":141,"TASMIN":92,"V8":22}},"UAZ":{"n":13,"models":{}},"UMM":{"n":14,"models":{}},"VANDEN PLAS":{"n":620,"models":{"1100":51,"1300":163,"1500":66,"PRINCESS":193,"AUTO":34}},"VDL":{"n":1,"models":{}},"VOLGA":{"n":14,"models":{}},"VOLKSWAGEN  COMM":{"n":42,"models":{}},"WEIDEMANN":{"n":1,"models":{}},"WOLSELEY":{"n":2821,"models":{"1100":23,"1300":70,"1500":518,"2200":9,"6/110":100,"4/44":144,"15/50":110,"15/60":37,"16/60":195,"18/85":84,"6/90":51,"6/99":31,"HORNET":435,"SIX":51}},"YUAN":{"n":1,"models":{}},"ADRIA":{"n":836,"models":{"SONIC":4}},"ALEXANDER DENNIS":{"n":1,"models":{}},"ALL WHEEL DRIVE":{"n":2,"models":{}},"ARO":{"n":3,"models":{}},"ASIA":{"n":15,"models":{"ROCSTA":14}},"AUSA":{"n":1,"models":{}},"AUTO-TRAIL":{"n":1753,"models":{"DUCATO":599,"SCUDO":6}},"BAVARIA":{"n":6,"models":{"I650":1}},"BCS":{"n":2,"models":{}},"BELARUS":{"n":1,"models":{}},"BENELLI":{"n":2,"models":{}},"BENFORD":{"n":263,"models":{}},"BENYE":{"n":1,"models":{}},"BITELLI":{"n":1,"models":{}},"BOB CAT":{"n":49,"models":{}},"BOMAG":{"n":15,"models":{}},"BONSER":{"n":16,"models":{}},"BREMACH":{"n":1,"models":{}},"BURSTNER":{"n":257,"models":{"LYSEO":11}},"CAN-AM":{"n":977,"models":{"MAVERICK":62,"TRAXTER":699,"COMMANDER":6,"DS":3,"OUTLANDER":50,"RENEGADE":8,"SPYDER":3}},"CARADO":{"n":140,"models":{"I338":10,"I339":5,"I447":7,"I449":9}},"CASE IH":{"n":6,"models":{}},"CELCO PROFIL":{"n":1,"models":{}},"CHAUSSON":{"n":1954,"models":{"BEST OF":59,"FLASH":298,"WELCOME":255}},"CI MOTORHOME":{"n":1628,"models":{"316":2,"DUCATO":6}},"CLAAS":{"n":1,"models":{}},"CORVUS":{"n":13,"models":{"TERRAIN":8}},"DAF TRUCKS":{"n":21,"models":{"FA":7,"LF":4}},"DEMM":{"n":5,"models":{}},"DETHLEFFS":{"n":481,"models":{"TRAVEL":1,"ADVANTAGE":15,"ESPRIT":1,"EVAN":3,"GLOBEBUS":40,"MAGIC EDITION":1,"PULSE":22,"SUNLIGHT":56,"TREND":167}},"DIAMOND":{"n":10,"models":{}},"DUCATI":{"n":2,"models":{}},"ERF":{"n":115,"models":{}},"ETRUSCO":{"n":105,"models":{"A SERIES":8,"I SERIES":23,"T SERIES":1}},"EUCLID":{"n":1,"models":{}},"EXPLORER":{"n":29,"models":{}},"FANTIC MOTOR":{"n":1,"models":{}},"FARBOUD":{"n":1,"models":{}},"FELQ":{"n":1,"models":{}},"FENDT":{"n":3,"models":{}},"FODEN":{"n":359,"models":{}},"FORD NEW HOLLAND":{"n":2,"models":{}},"FREIGHT ROVER":{"n":103,"models":{"SHERPA":43}},"FUJI HEAVY IND":{"n":1,"models":{}},"GAZ":{"n":8,"models":{}},"GM ITALIA":{"n":1,"models":{}},"GROVE":{"n":1,"models":{}},"GUY":{"n":55,"models":{}},"HINO":{"n":2,"models":{"FY 2PUKA":1}},"HUSQVARNA":{"n":1,"models":{}},"HY-MAC LTD":{"n":2,"models":{}},"HYMER":{"n":817,"models":{"AYERS ROCK":19,"B CLASS":96,"CAPE TOWN":1,"CAR":2,"COMPACT CLASS":12,"DUOMOBIL":6,"EX CLASS":46,"EXSIS":189,"GRAND CANYON":28,"RIO":1,"ML CLASS":69,"SERENGETI":1,"SIERRA NEVADA":2,"SYDNEY":6,"T CLASS":40,"TRAMP":5,"VAN":15,"YELLOWSTONE":6}},"ISEKI":{"n":9,"models":{}},"ITINEO":{"n":48,"models":{"FB650":2,"FC650":6,"JB700":1,"MB700":1,"MB740":2,"MC740":11,"SB700":6,"SB740":8}},"IVECO FORD":{"n":7,"models":{"DAILY":6}},"JACOBSEN":{"n":1,"models":{}},"JAWA":{"n":1,"models":{}},"JOHNSTON SWEEPERS":{"n":1,"models":{}},"KAISAR":{"n":3,"models":{}},"KARMANN":{"n":2,"models":{}},"KARRIER":{"n":99,"models":{}},"KAWASAKI":{"n":2729,"models":{"KAF":795,"KDF":831,"KDT":357,"KVF":4,"MULE":40,"KLF":1}},"KAWASAKI-KL":{"n":48,"models":{"KAF":15,"KDT":1,"MULE":24}},"KIOTI":{"n":59,"models":{}},"KNAUS":{"n":530,"models":{"BOXLIFE":115,"BOXSTAR":58,"SKY":49,"SUN":13,"VAN":24}},"KOLLTER":{"n":1,"models":{}},"KOMATSU":{"n":3,"models":{}},"KTM":{"n":21,"models":{"450":1,"X-BOW":15}},"LAMBORGHINI":{"n":5457,"models":{"AVENTADOR":446,"COUNTACH":1,"DIABLO":23,"GALLARDO":400,"HURACAN":1146,"MURCIELAGO":78,"URUS":2283,"REVUELTO":184,"TEMERARIO":94}},"LE VOYAGEUR":{"n":1,"models":{"CLI682":1}},"LEYLAND AM":{"n":77,"models":{}},"LEYLAND NATIONAL":{"n":10,"models":{}},"LEYLAND SCOTSTOUN":{"n":2,"models":{}},"LHY":{"n":1,"models":{"M":1}},"LINER":{"n":50,"models":{}},"LONSDALE":{"n":3,"models":{}},"MAGIRUS DEUTZ":{"n":16,"models":{}},"MATBRO":{"n":4,"models":{}},"MCCORMICK":{"n":6,"models":{}},"MECALAC":{"n":30,"models":{"TA":29}},"MERCURY":{"n":361,"models":{}},"MERLO":{"n":13,"models":{}},"MOBILVETTA":{"n":87,"models":{"K-SILVER":23,"K-YACHT":40}},"MUIR-HILL":{"n":31,"models":{}},"MZ":{"n":17,"models":{"ETZ 125":5,"TS125 ALPINE":2}},"NEW HOLLAND":{"n":6,"models":{}},"NIESMANN + BISCHOFF":{"n":17,"models":{"ARTO":2,"ISMOVE":9,"SMOVE":4}},"NSU":{"n":159,"models":{"1000":15,"1200":19,"PRINZ":41,"RO80":45}},"OPTARE":{"n":2,"models":{"ALERO":1,"SOLO":1}},"OTHER FRENCH":{"n":178,"models":{}},"OTHER JAPANESE/ASIAN":{"n":24,"models":{}},"OTHER WEST EUROPEAN":{"n":76,"models":{}},"OTHER/COMMERCIAL/THORNEYCROFT":{"n":88,"models":{}},"PEGASO":{"n":1,"models":{}},"PERODUA":{"n":1893,"models":{"KELISA":225,"KENARI":168,"MYVI":1467,"NIPPA":26}},"PILOTE":{"n":703,"models":{"G600":14,"G650":6,"G700":2,"G740":6,"P716":3,"P740":9,"P746":1,"V600":5}},"POCLAIN":{"n":1,"models":{}},"POLARIS INDUSTRIES":{"n":2,"models":{}},"PRAGA":{"n":3,"models":{}},"PROTON":{"n":1194,"models":{"JUMBUCK":362,"GEN 2":108,"PERSONA":108,"COMPACT":12,"GE":120,"GL":12,"GLS":6,"IMPIAN":42,"SATRIA":104,"SAVVY":263,"SE":16,"SL":7,"WIRA":26}},"RAIDER":{"n":1,"models":{}},"RAPIDO":{"n":204,"models":{"650":1,"700":5,"740":6,"803":10,"850":3,"855":2,"880":1,"883":1,"896":6,"8065":1,"8066":3,"8086":1,"8090":1,"8094":5,"8096":10,"9090":2,"9094":4,"FB":1,"I190":1,"I96":1,"S11":2,"S8":81,"S80":10,"SB":1,"SLB":1}},"ROADLESS":{"n":3,"models":{}},"ROLLER TEAM":{"n":27,"models":{"PEGASO":20}},"SAME":{"n":3,"models":{}},"SCANIA":{"n":28,"models":{}},"SD":{"n":7,"models":{}},"SEDDON/ATKINSON":{"n":118,"models":{}},"STOTHERT AND PITT":{"n":6,"models":{}},"TAKEUCHI":{"n":1,"models":{}},"TEC":{"n":1,"models":{}},"TEREX":{"n":2,"models":{"TA1":1}},"TONG YANG":{"n":1,"models":{}},"TRANSBUS INT":{"n":2,"models":{}},"TRIGANO":{"n":964,"models":{"TRIBUTE DUCATO":4}},"UNIMOG":{"n":10,"models":{}},"UNIVERSAL":{"n":26,"models":{}},"VALMET":{"n":1,"models":{}},"VALTRA":{"n":2,"models":{"N SERIES":1}},"VECTRIX":{"n":1,"models":{}},"WHITBY MORRISON":{"n":2,"models":{}},"WHITLOCK BROS":{"n":1,"models":{}},"WIESMANN":{"n":10,"models":{}},"WILDAX":{"n":503,"models":{"ALTAIR":36,"AURORA":81,"CONSTELLATION":48,"EUROPA 6M":118,"METEOR":35,"PROTEUS":24,"PULSAR":73,"SOLARIS":73,"TRITON":6}},"WINGATE + ROGERS":{"n":1,"models":{}},"WINGET":{"n":122,"models":{}},"YALE":{"n":2,"models":{}},"YANMAR":{"n":9,"models":{}},"ZENNCO":{"n":1,"models":{}},"ZETOR":{"n":11,"models":{}},"BRISTOL":{"n":192,"models":{"400":24,"401":18,"403":17,"404":7,"405":20,"406":6,"407":3,"408":2,"409":3,"410":7,"411":20,"412":8,"603":4,"BLENHEIM":8,"BRITANNIA":5,"BRIGAND":2,"FIGHTER":2,"SPEEDSTER":1}},"EBRO":{"n":4,"models":{}},"LADA":{"n":179,"models":{"1200":15,"1300":1,"1500":12,"1600":4,"NIVA":38,"SAMARA":8,"HUSSAR":9,"RIVA":39}},"MARCOS":{"n":226,"models":{}},"PONTIAC":{"n":1293,"models":{"ACADIAN":1,"BONNEVILLE":38,"CATALINA":33,"EXECUTIVE":1,"FIREBIRD":491,"TEMPEST":16}},"SINGER":{"n":1412,"models":{"1500":10,"GAZELLE":253,"CHAMOIS":193,"HUNTER":16,"VOGUE":184}},"R-VISION":{"n":5,"models":{"TRAIL":1}},"CHERY":{"n":23224,"models":{"TIGGO":23163}},"HONCHING":{"n":2,"models":{}},"KOENIGSEGG":{"n":12,"models":{}},"MAEVING":{"n":2,"models":{}},"SAKURA":{"n":1,"models":{}},"CORVETTE":{"n":180,"models":{"C6":25,"Z06":5}},"ACURA":{"n":24,"models":{"MDX":8,"TL":1}},"AEON":{"n":6,"models":{"ARGON":1,"COBRA":2}},"AGRIFAC":{"n":1,"models":{}},"AJS":{"n":19,"models":{}},"AVANTI":{"n":1,"models":{}},"BETA":{"n":1,"models":{}},"BOMBARDIER":{"n":4,"models":{"DS 250":1}},"BRABUS":{"n":2,"models":{}},"BRONTO":{"n":1,"models":{}},"BSA":{"n":150,"models":{}},"BUGATTI":{"n":140,"models":{}},"CAGIVA":{"n":2,"models":{}},"CAPRI":{"n":2,"models":{}},"CLASSIC REPLICAS":{"n":4,"models":{"MULE":1,"VIPER":3}},"CZ":{"n":5,"models":{}},"DAX":{"n":1,"models":{}},"DE TOMASO":{"n":50,"models":{}},"ENTERPRISE BUS":{"n":1,"models":{}},"GARELLI":{"n":1,"models":{}},"GILERA":{"n":1,"models":{}},"GORDON MURRAY":{"n":31,"models":{"T.50":22}},"GRINNALL":{"n":1,"models":{}},"HARLEY-DAVIDSON":{"n":2,"models":{}},"HOHENESTER":{"n":1,"models":{}},"HOUSEHAM":{"n":1,"models":{}},"IBC":{"n":5,"models":{}},"JAMES":{"n":10,"models":{}},"JIALING":{"n":4,"models":{}},"JORDAN":{"n":1,"models":{}},"KYMCO":{"n":45,"models":{"KXR":3,"MAXXER":5,"MXU 150":4,"MXU 250":2,"MXU 300":7,"MXU 500":7,"MXU 450":1,"MXU":10}},"LAMBRETTA":{"n":31,"models":{}},"MATCHLESS":{"n":1,"models":{}},"MAYBACH":{"n":47,"models":{"57":16,"62":24}},"MGB":{"n":8,"models":{"ATX":1}},"MGXPOWER":{"n":26,"models":{"SV":21}},"MK SPORTSCARS":{"n":5,"models":{}},"MOBYLETTE":{"n":1,"models":{}},"MOSKVICH":{"n":12,"models":{"427":4,"434":2}},"NOBLE":{"n":6,"models":{"M600":4}},"NOBLE AUTOMOTIVE":{"n":2,"models":{}},"NORTON":{"n":8,"models":{"COMMANDO":2}},"OTHER EAST EUROPEAN":{"n":6,"models":{}},"PGO":{"n":9,"models":{"QUADZILLA":3}},"POLSKI-FIAT":{"n":12,"models":{"125P":1}},"PUCH":{"n":17,"models":{}},"PULSE":{"n":1,"models":{}},"RALEIGH":{"n":9,"models":{}},"RENEGADE":{"n":2,"models":{}},"ROBIN HOOD":{"n":1,"models":{}},"RUF":{"n":1,"models":{}},"SAXON":{"n":1,"models":{}},"SIMSON":{"n":1,"models":{}},"SKYWING":{"n":1,"models":{}},"SMC":{"n":27,"models":{"QUADZILLA":4,"CG 500":11,"TA":2}},"SPYKER":{"n":1,"models":{}},"STRATHCARRON":{"n":1,"models":{"SC-5A":1}},"STUART TAYLOR":{"n":9,"models":{"LOCO BLADE":2}},"SUKIDA":{"n":2,"models":{}},"SUNBEAM":{"n":3380,"models":{"ALPINE":1368,"IMP":47,"RAPIER":482,"STILETTO":94,"SUNBEAM":2,"TALBOT":225,"TIGER":324}},"SUPERBYKE":{"n":1,"models":{}},"TIGER":{"n":3,"models":{}},"URSUS":{"n":1,"models":{}},"VELOCETTE":{"n":3,"models":{}},"VELOSOLEX":{"n":1,"models":{"S 3800":1}},"VENTURI":{"n":2,"models":{"ATLANTIQUE":2}},"VINTAGE":{"n":1,"models":{}},"WARTBURG":{"n":52,"models":{"KNIGHT":17,"TOURIST":4}},"WELLS":{"n":3,"models":{"VERTIGE":3}},"ZASTAVA":{"n":18,"models":{"YUGO":4}},"ZENOS":{"n":20,"models":{"E10":20}},"ADLY":{"n":1,"models":{"ATV":1}},"BASHAN":{"n":22,"models":{"BS 200":2,"BS 250":13}},"BLAW KNOX":{"n":1,"models":{}},"BOOM":{"n":1,"models":{"LOW RIDER":1}},"BRP":{"n":30,"models":{"CAN-AM OUTLANDER":2,"CAN-AM RENEGADE":1,"CAN-AM TRAXTER":11,"TRAXTER":4}},"CCM":{"n":1,"models":{}},"CECTEK":{"n":2,"models":{"GLADIATOR":1,"QUADRIFT":1}},"CFMOTO":{"n":74,"models":{"CF 625":5,"CF 800":15,"CFORCE":28,"TERRAIN":5,"TRACKER 800":5,"UFORCE":5,"X6":2,"Z8":1,"ZFORCE":7}},"CHONGQING":{"n":1,"models":{}},"DINLI":{"n":1,"models":{"DL 901":1}},"FOREST RIVER":{"n":2,"models":{}},"GAS GAS":{"n":2,"models":{}},"GOKA":{"n":2,"models":{"GK 650":2}},"GSMOON":{"n":1,"models":{"XY KD 260":1}},"JINLING":{"n":8,"models":{}},"KASEA":{"n":1,"models":{"QUADZILLA":1}},"KAZUMA":{"n":1,"models":{}},"KINROAD":{"n":2,"models":{}},"LIN-HAI":{"n":3,"models":{}},"LONCIN":{"n":4,"models":{}},"MOTO AUPA":{"n":1,"models":{"LCTM P50":1}},"MUTT":{"n":3,"models":{}},"QUADRO":{"n":1,"models":{"4":1}},"REWACO":{"n":1,"models":{}},"SEGWAY":{"n":140,"models":{"AT10":14,"FUGELMAN":14,"AT5":10,"SNARLER":71,"UT10 CREW PREMIUM":4,"VILLAIN SX10":26}},"SPY RACING":{"n":24,"models":{"SPY3":5}},"TAIWAN GOLDEN BEE":{"n":9,"models":{"EST":3,"FBE":3,"FBF":1,"FCC":1,"FLG":1}},"TGB":{"n":141,"models":{"EST":32,"ETT":8,"FBH":3,"FLH":8,"FTG":66,"FTH":16,"LTH":4,"UTT":2,"WTH":2}},"URAL":{"n":1,"models":{}},"VULCAN":{"n":1,"models":{}},"XINLING":{"n":1,"models":{"XL 250":1}},"YAMOTO":{"n":1,"models":{}}}}</script>
+<script>
+const $=id=>document.getElementById(id);
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));return true}catch(e){return false}};
+const pristine=document.documentElement.cloneNode(true);
+const built=JSON.parse($('db').textContent),stored=load('rw-data',null);
+const age=d=>d?+d.quarter.replace(/\D/g,''):0;
+let data=age(stored)>age(built)?stored:built,spots=load('rw-spots',[]),hard=false,make=null;
+
+function split(line){
+  const out=[];let cur='',q=false;
+  for(let i=0;i<line.length;i++){const c=line[i];
+    if(c=='"'){if(q&&line[i+1]=='"'){cur+='"';i++}else q=!q}
+    else if(c==','&&!q){out.push(cur);cur=''}else cur+=c}
+  out.push(cur);return out;
+}
+async function readFile(file){
+  const reader=file.stream().pipeThrough(new TextDecoderStream()).getReader();
+  let buf='',head=null,col,quarter,done=false,seen=0;const makes={};
+  const row=line=>{
+    if(!line.trim())return;const c=split(line);
+    if(!head){head=c.map(s=>s.replace(/^\uFEFF/,'').trim());
+      col=n=>head.indexOf(n);
+      const qs=head.map((h,i)=>{const m=h.match(/^(\d{4})\s*Q([1-4])$/);return m&&{h,i,v:+m[1]*10+ +m[2]}}).filter(Boolean).sort((a,b)=>b.v-a.v);
+      if(!qs.length||col('Make')<0||col('GenModel')<0||col('BodyType')<0)throw Error('bad');
+      quarter=qs[0];return}
+    if(!/^(cars|light goods)/i.test(c[col('BodyType')]))return;
+    const ls=col('LicenceStatus');if(ls>=0&&c[ls]!='Licensed')return;
+    const mk=c[col('Make')].trim();let md=c[col('GenModel')].trim();
+    const n=parseInt(String(c[quarter.i]).replace(/,/g,''),10);
+    if(!n||/missing|unknown/i.test(mk))return;
+    const m=makes[mk]||(makes[mk]={n:0,models:{}});m.n+=n;
+    if(md.startsWith(mk+' '))md=md.slice(mk.length+1);
+    if(!/missing|unknown/i.test(md))m.models[md]=(m.models[md]||0)+n;
+  };
+  while(!done){
+    const r=await reader.read();done=r.done;buf+=r.value||'';
+    const lines=buf.split(/\r?\n/);buf=done?'':lines.pop();
+    lines.forEach(row);seen+=lines.length;
+    $('status').textContent='Reading… '+seen.toLocaleString('en-GB')+' rows';
+  }
+  if(!Object.keys(makes).length)throw Error('empty');
+  return{quarter:quarter.h,makes};
+}
+// 1 = most common; 100 = 10 or fewer on the road. Log scale.
+function points(n,max){
+  if(n<=10)return 100;
+  return Math.max(1,Math.min(100,Math.round(1+99*Math.log(max/n)/Math.log(max/10))));
+}
+function show(){
+  $('setup').hidden=!!data;$('game').hidden=!data;
+  if(data)$('source').textContent='Licensed cars and vans, DfT df_VEH0120_UK, '+data.quarter+'.';
+  $('log').innerHTML='';
+  [...spots].reverse().forEach(s=>{const li=document.createElement('li'),a=document.createElement('span'),b=document.createElement('b');a.textContent=s.name;b.textContent=s.p;li.append(a,b);$('log').append(li)});
+  $('total').textContent=spots.reduce((t,s)=>t+s.p,0);
+}
+function suggest(input,box,names,pick){
+  box.innerHTML='';const t=input.value.trim().toLowerCase();if(!t)return;
+  names.filter(n=>n.toLowerCase().includes(t))
+    .sort((a,b)=>(b.toLowerCase().startsWith(t))-(a.toLowerCase().startsWith(t))||a.localeCompare(b))
+    .slice(0,5).forEach(n=>{const b=document.createElement('button');b.className='alt';b.textContent=n;b.onclick=()=>{box.innerHTML='';pick(n)};box.append(b)});
+}
+function score(name,n,max){
+  const seen=spots.some(s=>s.name===name),p=seen?0:points(n,max);
+  if(!seen){spots.push({name,p});save('rw-spots',spots)}
+  $('score').textContent=p;
+  $('what').textContent=seen?name+' already spotted on this trip':name+': '+n.toLocaleString('en-GB')+' on the road';
+  $('make').value=$('model').value='';$('model').hidden=true;make=null;document.activeElement.blur();show();
+}
+$('make').oninput=()=>{make=null;$('model').hidden=true;$('modelList').innerHTML='';
+  suggest($('make'),$('makeList'),Object.keys(data.makes),n=>{
+    if(!hard)return score(n,data.makes[n].n,Math.max(...Object.values(data.makes).map(m=>m.n)));
+    make=n;$('make').value=n;$('model').hidden=false;$('model').value='';$('model').focus();
+  })};
+$('model').oninput=()=>suggest($('model'),$('modelList'),Object.keys(data.makes[make].models),n=>{
+  const max=Math.max(...Object.values(data.makes).flatMap(m=>Object.values(m.models)));
+  score(make+' '+n,data.makes[make].models[n],max)});
+function mode(h){hard=h;make=null;$('easy').setAttribute('aria-pressed',!h);$('hard').setAttribute('aria-pressed',h);
+  $('make').value='';$('model').hidden=true;$('makeList').innerHTML=$('modelList').innerHTML=''}
+$('easy').onclick=()=>mode(false);$('hard').onclick=()=>mode(true);
+function reset(){$('score').textContent='?';$('what').textContent='1 is common, 100 is very rare'}
+$('undo').onclick=()=>{spots.pop();save('rw-spots',spots);reset();show()};
+let armed=false;
+$('new').onclick=()=>{if(!armed){armed=true;$('new').textContent='Tap again to clear this trip';setTimeout(()=>{armed=false;$('new').textContent='Start a new trip'},3000);return}
+  armed=false;$('new').textContent='Start a new trip';spots=[];save('rw-spots',spots);reset();show()};
+$('reload').onclick=()=>{$('setup').hidden=false;$('game').hidden=true;$('file').value='';$('status').textContent=''};
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;
+  try{data=await readFile(f);const ok=save('rw-data',data);$('status').textContent='';show();
+    if(!ok)$('source').textContent+=' This browser couldn’t save it, so you’ll need to choose the file again next time.'}
+  catch(err){$('status').textContent='That file couldn’t be read. Choose df_VEH0120_UK.csv, unedited.'}};
+$('build').onclick=()=>{
+  const page=pristine.cloneNode(true);
+  page.querySelector('#db').textContent=JSON.stringify(data).replace(/</g,'\\u003c');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob(['<!doctype html>\n'+page.outerHTML],{type:'text/html'}));
+  a.download='index.html';a.click();
+};
+show();
+</script></body></html>
